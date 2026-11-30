@@ -2,11 +2,11 @@
 // 由 scripts/shoot.mjs 调用, 各仓库的 scripts/shoot.mjs 只描述截图场景. 依赖 devDependencies 里的 playwright-core 与 sharp; README 用图取 TinyPNG 与 sharp 压缩结果中更小的.
 // 只手动执行(npm run shots), 不接入打包与发布流程; 截图更新后连同 README 一起提交.
 // 截图期间屏幕上会出现一个 VS Code 窗口, 不要操作它.
-// 环境变量: VSCODE_APP VS Code 位置; SHOOT_PORT 调试端口; SHOOT_THEME 截图用的颜色主题; TINIFY_KEYS TinyPNG 的 key;
+// 环境变量: VSCODE_APP VS Code 位置; SHOOT_PORT 指定调试端口, 默认自动分配; SHOOT_THEME 截图用的颜色主题; TINIFY_KEYS TinyPNG 的 key;
 //          SHOOT_THEME_EXT 额外加载的主题扩展目录, 默认取同级目录下的 editor-comfort-theme(存在时).
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
+import net from "node:net";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import sharp from "sharp";
@@ -79,24 +79,138 @@ export function parseArgs(repo) {
 	return { out, readme, only: rest };
 }
 
+const LOOPBACK = "127.0.0.1";
+
+async function checkPort(port) {
+	if (!port) return;
+	const probe = net.createServer();
+	await new Promise((resolve, reject) => {
+		probe.once("error", reject);
+		probe.listen({ host: LOOPBACK, port, exclusive: true }, () => probe.close(resolve));
+	});
+}
+
+function listenerIsOwned(pid, port) {
+	return (
+		spawnSync(
+			"/usr/sbin/lsof",
+			["-nP", "-a", "-p", String(pid), `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"],
+			{ encoding: "utf8", timeout: 1_000 }
+		)
+			.stdout?.split("\n")
+			.includes(`p${pid}`) === true
+	);
+}
+
+export async function waitForDebugEndpoint(proc, profile, configuredPort, timeoutMs = 60_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null)
+			throw new Error("本轮 VS Code 进程在调试端点就绪前退出");
+		const portFile = path.join(profile, "DevToolsActivePort");
+		const [portText, expectedPath] = configuredPort
+			? [String(configuredPort), undefined]
+			: fs.existsSync(portFile)
+				? fs.readFileSync(portFile, "utf8").split(/\r?\n/)
+				: [];
+		const port = Number(portText);
+		if (
+			Number.isInteger(port) &&
+			port >= 1 &&
+			port <= 65535 &&
+			listenerIsOwned(proc.pid, port)
+		) {
+			try {
+				const response = await fetch(`http://${LOOPBACK}:${port}/json/version`, {
+					redirect: "error",
+					signal: AbortSignal.timeout(1_000),
+				});
+				const { webSocketDebuggerUrl } = await response.json();
+				const socket = new URL(webSocketDebuggerUrl);
+				if (
+					response.ok &&
+					socket.protocol === "ws:" &&
+					socket.hostname === LOOPBACK &&
+					Number(socket.port) === port &&
+					/^\/devtools\/browser\/[a-z0-9-]+$/i.test(socket.pathname) &&
+					(configuredPort || socket.pathname === expectedPath) &&
+					listenerIsOwned(proc.pid, port)
+				)
+					return socket.href;
+			} catch {
+				// Electron 可能已开始监听，但调试握手暂未就绪。
+			}
+		}
+		await sleep(200);
+	}
+	throw new Error("本轮 VS Code 的调试端点未就绪或监听进程不匹配");
+}
+
 /**
  * 启动 VS Code 并返回操作句柄.
  * @param {object} o - 启动选项
  * @param {string} o.repo - 扩展仓库根目录
  * @param {string} o.id - 短标识, 用于配置目录名(IPC socket 路径不能超过 103 字节, 所以要短)
- * @param {number} o.port - 默认调试端口
  * @param {(ws: string) => void} [o.setup] - 在工作区目录里准备文件
  * @param {object} [o.settings] - 额外的用户设置
  * @param {string[]} [o.open] - 启动时打开的文件(相对工作区)
  */
 export async function launch(o) {
+	const requestedPort = process.env.SHOOT_PORT;
+	const port = requestedPort === undefined ? 0 : Number(requestedPort);
+	if (requestedPort !== undefined && (!/^\d+$/.test(requestedPort) || port < 1 || port > 65535))
+		throw new Error("SHOOT_PORT 必须是 1–65535 之间的整数");
+	try {
+		await checkPort(port);
+	} catch (error) {
+		throw new Error(`无法使用 SHOOT_PORT ${port}: ${error.code ?? "无法监听"}`, {
+			cause: error,
+		});
+	}
+
+	const cache = path.join(o.repo, ".ai-ctx", "cache", "shoot");
+	fs.mkdirSync(cache, { recursive: true });
+	const root = fs.mkdtempSync(path.join(cache, `${o.id}-`));
+	const run = {};
+	let closing;
+	const cleanup = () => {
+		run.proc?.kill();
+		fs.rmSync(root, { recursive: true, force: true });
+	};
+	const close = () =>
+		(closing ??= (async () => {
+			try {
+				await run.browser?.close().catch(() => {});
+				if (run.proc?.pid && run.proc.exitCode === null && run.proc.signalCode === null) {
+					run.proc.kill();
+					await Promise.race([run.exited, sleep(1_500)]);
+					if (run.proc.exitCode === null && run.proc.signalCode === null)
+						run.proc.kill("SIGKILL");
+				}
+			} finally {
+				process.off("exit", cleanup);
+				process.off("SIGINT", interrupt);
+				process.off("SIGTERM", terminate);
+				cleanup();
+			}
+		})());
+	const interrupt = () => void close().finally(() => process.exit(130));
+	const terminate = () => void close().finally(() => process.exit(143));
+	process.once("exit", cleanup);
+	process.once("SIGINT", interrupt);
+	process.once("SIGTERM", terminate);
+	try {
+		return await launchInRoot(o, root, port, run, close);
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+async function launchInRoot(o, root, port, run, close) {
 	const { out, readme, only } = parseArgs(o.repo);
 	const app = process.env.VSCODE_APP || "/Applications/Visual Studio Code.app";
 	const code = path.join(app, "Contents/MacOS/Code");
-	const port = Number(process.env.SHOOT_PORT || o.port);
-	// 配置目录, 工作区与扩展目录每次重建, 不残留上次的窗口布局; 工作区放在 ~/.cache 下, 截图里的路径短且不暴露仓库位置
-	const root = path.join(os.homedir(), ".cache", `${o.id}-shoot`);
-	fs.rmSync(root, { recursive: true, force: true });
 	const profile = path.join(root, "p");
 	const ws = path.join(root, "demo");
 	const settingsFile = path.join(profile, "User", "settings.json");
@@ -149,6 +263,7 @@ export async function launch(o) {
 			"--extensions-dir",
 			path.join(root, "ext"),
 			...extArgs,
+			"--remote-debugging-address=127.0.0.1",
 			`--remote-debugging-port=${port}`,
 			"--disable-workspace-trust",
 			"--skip-welcome",
@@ -158,28 +273,12 @@ export async function launch(o) {
 		],
 		{ stdio: "ignore" }
 	);
-	const kill = () => {
-		try {
-			proc.kill();
-		} catch {
-			/* 退出钩子里不能抛错 */
-		}
-	};
-	process.on("exit", kill);
-
-	let browser;
-	for (let i = 0; i < 60 && !browser; i++) {
-		await sleep(1000);
-		try {
-			browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-		} catch {
-			/* 端口未就绪, 继续轮询 */
-		}
-	}
-	if (!browser) {
-		kill();
-		throw new Error("连不上 VS Code 的调试端口");
-	}
+	run.proc = proc;
+	run.exited = new Promise(resolve => proc.once("exit", resolve));
+	const failed = new Promise((_, reject) => proc.once("error", reject));
+	const endpoint = await Promise.race([failed, waitForDebugEndpoint(proc, profile, port)]);
+	const browser = await chromium.connectOverCDP(endpoint, { timeout: 5_000 });
+	run.browser = browser;
 	let page;
 	for (let i = 0; i < 60 && !page; i++) {
 		for (const c of browser.contexts()) {
@@ -198,7 +297,6 @@ export async function launch(o) {
 		if (!page) await sleep(1000);
 	}
 	if (!page) {
-		kill();
 		throw new Error("没找到工作台页面");
 	}
 	await page.waitForSelector(".monaco-workbench .part.editor", { timeout: 60000 });
@@ -327,10 +425,7 @@ export async function launch(o) {
 			}
 			return file;
 		},
-		async close() {
-			await browser.close().catch(() => {});
-			kill();
-		},
+		close,
 	};
 	return h;
 }

@@ -3,7 +3,7 @@
 	"category": "Markdown Preview Toolkit",
 	"command.clearDiagramCache": "Clear Diagram Cache and Refresh Preview",
 	"config.kroki.enabled": "Render diagram code blocks such as `plantuml`, `graphviz` and `d2` with Kroki.",
-	"config.kroki.server": "Kroki server URL. The default public server receives the source of every diagram you preview; point this at a self-hosted server such as `http://localhost:8000` to keep diagrams on your machine.",
+	"config.kroki.server": "Kroki server URL in User Settings. The public default receives diagram source. To keep your diagrams on your machine, use a self-hosted endpoint such as `http://localhost:8000`.",
 	"config.kroki.timeout": "How long to wait for the Kroki server, in milliseconds.",
 	"config.kroki.languages": "Map extra code block languages to Kroki diagram types, for example `{ \"uml\": \"plantuml\" }`. Map a language to an empty string to stop rendering it.",
 	"config.kroki.darkMode": "Invert diagram colors in dark themes so they blend with the editor instead of sitting on a white card. Colored elements may shift hue slightly.",

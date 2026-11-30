@@ -89,6 +89,7 @@
 		"oxfmt": "^0.75.0",
 		"oxlint": "^1.90.0",
 		"playwright-core": "^1.64.1",
+		"saxes": "6.0.0",
 		"sharp": "^0.35.5",
 		"typescript": "^7.0.2",
 		"vitest": "^5.0.5",
@@ -108,14 +109,16 @@
 				},
 				"markdownToolkit.kroki.server": {
 					"type": "string",
+					"scope": "resource",
 					"default": "https://kroki.io",
 					"order": 11,
 					"markdownDescription": "%config.kroki.server%"
 				},
 				"markdownToolkit.kroki.timeout": {
-					"type": "number",
+					"type": "integer",
 					"default": 15000,
 					"minimum": 1000,
+					"maximum": 2147483647,
 					"order": 12,
 					"description": "%config.kroki.timeout%"
 				},

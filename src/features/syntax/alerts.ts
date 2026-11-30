@@ -67,9 +67,8 @@ type AlertMeta = {
 };
 
 function styleOf(kind: string): AlertType {
-	return ALERT_TYPES.includes(kind as AlertType)
-		? (kind as AlertType)
-		: (CALLOUT_STYLES[kind] ?? "note");
+	if (ALERT_TYPES.includes(kind as AlertType)) return kind as AlertType;
+	return Object.hasOwn(CALLOUT_STYLES, kind) ? CALLOUT_STYLES[kind]! : "note";
 }
 
 function closingIndex(tokens: readonly Token[], openIndex: number): number {
@@ -79,18 +78,6 @@ function closingIndex(tokens: readonly Token[], openIndex: number): number {
 		if (token?.type === "blockquote_close" && token.level === open?.level) return index;
 	}
 	return -1;
-}
-
-/** 去掉 inline 内容中的第一行(标记行), 返回剩余内容是否为空。 */
-function dropFirstLine(inline: Token): boolean {
-	const children = inline.children ?? [];
-	const breakIndex = children.findIndex(
-		child => child.type === "softbreak" || child.type === "hardbreak"
-	);
-	inline.children = breakIndex < 0 ? [] : children.slice(breakIndex + 1);
-	const newline = inline.content.indexOf("\n");
-	inline.content = newline < 0 ? "" : inline.content.slice(newline + 1);
-	return inline.children.length === 0;
 }
 
 export function alertRule(state: StateCore): void {
@@ -106,7 +93,8 @@ export function alertRule(state: StateCore): void {
 		) {
 			continue;
 		}
-		const firstLine = inline.content.split("\n", 1)[0] ?? "";
+		const newline = inline.content.indexOf("\n");
+		const firstLine = newline < 0 ? inline.content : inline.content.slice(0, newline);
 		const match = MARKER.exec(firstLine.trim());
 		const close = closingIndex(tokens, index);
 		if (!match || close < 0) continue;
@@ -118,10 +106,14 @@ export function alertRule(state: StateCore): void {
 			title: (match[3] ?? "").trim(),
 			foldable: match[2] !== "",
 		};
-		if (dropFirstLine(inline)) {
+		inline.content = newline < 0 ? "" : inline.content.slice(newline + 1);
+		if (!inline.content) {
 			paragraph.hidden = true;
 			const paragraphClose = tokens[index + 3];
 			if (paragraphClose?.type === "paragraph_close") paragraphClose.hidden = true;
+		} else {
+			if (paragraph.map) paragraph.map = [paragraph.map[0] + 1, paragraph.map[1]];
+			if (inline.map) inline.map = [inline.map[0] + 1, inline.map[1]];
 		}
 		const tag = meta.foldable ? "details" : "div";
 		open.tag = tag;
@@ -156,7 +148,7 @@ export function installAlerts(
 	md: MarkdownIt,
 	labels: () => Readonly<Record<AlertType, string>>
 ): void {
-	md.core.ruler.after("inline", "markdown_toolkit_alerts", alertRule);
+	md.core.ruler.before("inline", "markdown_toolkit_alerts", alertRule);
 	md.renderer.rules[ALERT_TITLE_TOKEN] = (tokens, idx) => {
 		const token = tokens[idx];
 		const meta = token?.meta as AlertMeta | null | undefined;

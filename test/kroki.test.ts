@@ -1,427 +1,403 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { KrokiCache, cacheKey } from "../src/features/kroki/resultCache";
-import { type FetchLike, type KrokiResult, requestKroki } from "../src/features/kroki/client";
 import {
-	DEFAULT_KROKI_LANGUAGES,
+	type FetchLike,
+	MAX_TIMEOUT_MS,
+	requestKroki,
+	validTimeout,
+} from "../src/features/kroki/client";
+import {
 	normalizeServer,
 	resolveKrokiLanguages,
+	resolveServer,
 } from "../src/features/kroki/languages";
-import {
-	type KrokiSettings,
-	createKrokiRenderer,
-	createKrokiTypeRenderer,
-	prepareResult,
-} from "../src/features/kroki/render";
-import { krokiPrefix } from "../src/features/kroki/svg";
+import { type KrokiSettings, createKrokiRenderer } from "../src/features/kroki/render";
+import { type CachedResult, KrokiCache, cacheKey } from "../src/features/kroki/resultCache";
+import { prepareKrokiSvg } from "../src/features/kroki/svg";
+import { createMermaidRenderer } from "../src/features/mermaid/render";
 import { installFenceRouter } from "../src/markdown/fence";
 import { createPreviewMd } from "./markdown-helpers";
 
-const SVG = '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text></svg>';
+const SERVER = "https://diagram.example";
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 10"><text>ok</text></svg>';
+const IMG = prepareKrokiSvg(SVG)!;
+const resultFor = (id: string, type = "d2"): CachedResult => ({
+	kind: "svg",
+	image: IMG,
+	diagram: { id, type, svg: SVG },
+});
 
-function fakeFetch(
-	respond: (url: string, body: string) => Promise<{ ok: boolean; status: number; body: string }>
-): FetchLike & { calls: Array<{ url: string; body: string; method: string }> } {
-	const calls: Array<{ url: string; body: string; method: string }> = [];
-	const impl = (async (url, init) => {
-		calls.push({ url, body: init.body, method: init.method });
-		const { ok, status, body } = await respond(url, init.body);
-		return { ok, status, text: async () => body };
-	}) as FetchLike & { calls: typeof calls };
-	impl.calls = calls;
-	return impl;
-}
-
-describe("语言表", () => {
-	it("别名映射到 Kroki 类型", () => {
-		const languages = resolveKrokiLanguages(undefined);
-		expect(languages.get("puml")).toBe("plantuml");
-		expect(languages.get("dot")).toBe("graphviz");
-		expect(languages.has("mermaid")).toBe(false);
-		expect(languages.has("math")).toBe(false);
-	});
-
-	it("用户覆盖可追加, 改写与取消, 非字符串值忽略", () => {
+describe("Kroki 设置", () => {
+	it("映射别名与 Mermaid 默认回退，保留显式禁用", () => {
+		const defaults = resolveKrokiLanguages(undefined);
+		expect(defaults.get("puml")).toBe("plantuml");
+		expect(defaults.get("dot")).toBe("graphviz");
+		expect(defaults.get("mermaid")).toBe("mermaid");
+		expect(defaults.has("math")).toBe(false);
 		const languages = resolveKrokiLanguages({
-			UML: "PlantUML",
-			dot: "",
+			UML: " PlantUML ",
+			mermaid: "",
 			d2: 42,
-			graphviz: " graphviz ",
+			dot: "",
 		});
 		expect(languages.get("uml")).toBe("plantuml");
 		expect(languages.has("dot")).toBe(false);
+		expect(languages.has("mermaid")).toBe(false);
 		expect(languages.get("d2")).toBe("d2");
-		expect(languages.get("graphviz")).toBe("graphviz");
-		expect(languages.size).toBe(Object.keys(DEFAULT_KROKI_LANGUAGES).length);
 	});
 
-	it("服务器地址只接受 http 与 https, 去掉末尾斜杠", () => {
-		expect(normalizeServer("https://kroki.io/")).toBe("https://kroki.io");
-		expect(normalizeServer(" http://localhost:8000 ")).toBe("http://localhost:8000");
-		expect(normalizeServer("http://host/kroki//")).toBe("http://host/kroki");
-		expect(normalizeServer("ftp://kroki.io")).toBeUndefined();
-		expect(normalizeServer("kroki.io")).toBeUndefined();
-		expect(normalizeServer("https://kroki.io/?x=1")).toBeUndefined();
-		expect(normalizeServer(undefined)).toBeUndefined();
+	it("只读取用户批准的端点和扩展默认端点", () => {
+		const settings = {
+			globalValue: "http://localhost:8000/proxy/",
+			defaultValue: SERVER,
+			workspaceValue: "https://workspace.example",
+		};
+		expect(resolveServer(settings)).toBe("http://localhost:8000/proxy");
+		expect(resolveServer({ defaultValue: SERVER })).toBe(SERVER);
+		expect(resolveServer({ ...settings, globalValue: undefined })).toBeUndefined();
+		expect(resolveServer({ defaultValue: SERVER, workspaceFolderValue: SERVER + "/" })).toBe(
+			SERVER
+		);
+		expect(resolveServer({ ...settings, globalValue: "invalid" })).toBeUndefined();
+	});
+
+	it.each([
+		"ftp://diagram.example",
+		"diagram.example",
+		SERVER + "/?",
+		SERVER + "/#",
+		SERVER + "/?x=1",
+	])("拒绝不支持的地址 %s", value => {
+		expect(normalizeServer(value)).toBeUndefined();
+	});
+
+	it("接受清单支持范围内的整数毫秒数", () => {
+		expect(validTimeout(1_000)).toBe(true);
+		expect(validTimeout(MAX_TIMEOUT_MS)).toBe(true);
+		expect(validTimeout(1_000.5)).toBe(false);
+		expect(validTimeout(999)).toBe(false);
+		expect(validTimeout(MAX_TIMEOUT_MS + 1)).toBe(false);
 	});
 });
 
-describe("requestKroki", () => {
-	it("以 POST 发送源码并返回 SVG", async () => {
-		const fetchImpl = fakeFetch(async () => ({ ok: true, status: 200, body: SVG }));
-		const result = await requestKroki(
-			fetchImpl,
-			"https://kroki.io",
-			"graphviz",
-			"digraph{a->b}",
-			5000
+describe("Kroki 请求", () => {
+	it("POST 到结构化端点并传递图类型设置", async () => {
+		const fetchImpl = vi.fn<FetchLike>(async () => new Response(SVG));
+		expect(
+			await requestKroki(fetchImpl, SERVER + "/proxy", "d2", "a -> b", 5_000, { pad: "20" })
+		).toEqual({ kind: "svg", svg: SVG });
+		expect(fetchImpl).toHaveBeenCalledWith(
+			SERVER + "/proxy/d2/svg",
+			expect.objectContaining({
+				method: "POST",
+				body: "a -> b",
+				redirect: "manual",
+				headers: expect.objectContaining({ "Kroki-Diagram-Options-pad": "20" }),
+			})
 		);
-		expect(result).toEqual({ kind: "svg", svg: SVG });
-		expect(fetchImpl.calls).toEqual([
-			{ url: "https://kroki.io/graphviz/svg", body: "digraph{a->b}", method: "POST" },
-		]);
 	});
 
-	it("HTTP 错误带上状态码与响应正文", async () => {
-		const fetchImpl = fakeFetch(async () => ({
-			ok: false,
-			status: 400,
-			body: " Syntax error \n",
-		}));
-		const result = await requestKroki(
-			fetchImpl,
-			"https://kroki.io",
-			"plantuml",
-			"@startuml",
-			5000
+	it("拒绝跨源重定向并且只调用一次请求入口", async () => {
+		const fetchImpl = vi.fn<FetchLike>(
+			async () =>
+				new Response(null, {
+					status: 307,
+					headers: { location: "https://other.example/render" },
+				})
 		);
-		expect(result).toEqual({
+		expect(await requestKroki(fetchImpl, SERVER, "d2", "a", 5_000)).toEqual({
+			kind: "error",
+			failure: { reason: "redirect" },
+		});
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+	});
+
+	it("支持同源保留方法的重定向，限制循环次数", async () => {
+		const redirect = () =>
+			new Response(null, { status: 308, headers: { location: "/render" } });
+		const fetchImpl = vi
+			.fn<FetchLike>(async () => new Response(SVG))
+			.mockImplementationOnce(async () => redirect());
+		expect(await requestKroki(fetchImpl, SERVER, "d2", "a", 5_000)).toEqual({
+			kind: "svg",
+			svg: SVG,
+		});
+		expect(fetchImpl).toHaveBeenLastCalledWith(
+			SERVER + "/render",
+			expect.objectContaining({ method: "POST", body: "a" })
+		);
+		const loop = vi.fn<FetchLike>(async () => redirect());
+		expect(await requestKroki(loop, SERVER, "d2", "a", 5_000)).toEqual({
+			kind: "error",
+			failure: { reason: "redirect" },
+		});
+		expect(loop).toHaveBeenCalledTimes(4);
+	});
+
+	it("按流式字节数限制读取并取消超限响应", async () => {
+		const cancel = vi.fn();
+		const chunk = new Uint8Array(1024 * 1024);
+		const stream = new ReadableStream({
+			pull: controller => controller.enqueue(chunk),
+			cancel,
+		});
+		const fetchImpl: FetchLike = async () => new Response(stream);
+		expect(await requestKroki(fetchImpl, SERVER, "d2", "a", 5_000)).toEqual({
+			kind: "error",
+			failure: { reason: "too-large" },
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it("分别报告 HTTP、超时和网络错误", async () => {
+		const http: FetchLike = async () => new Response(" Syntax error \n", { status: 400 });
+		expect(await requestKroki(http, SERVER, "d2", "a", 5_000)).toEqual({
 			kind: "error",
 			failure: { reason: "http", status: 400, detail: "Syntax error" },
 		});
-	});
-
-	it("响应不是 SVG 时报错", async () => {
-		const fetchImpl = fakeFetch(async () => ({
-			ok: true,
-			status: 200,
-			body: "<html>proxy</html>",
-		}));
-		const result = await requestKroki(fetchImpl, "https://kroki.io", "d2", "a -> b", 5000);
-		expect(result).toEqual({ kind: "error", failure: { reason: "not-svg" } });
-	});
-
-	it("超时与网络错误分别归类", async () => {
-		const timeout = fakeFetch(async () => {
-			throw new DOMException("timed out", "TimeoutError");
-		});
-		expect(await requestKroki(timeout, "http://localhost:8000", "d2", "a", 1000)).toEqual({
+		const timeout: FetchLike = async () => {
+			throw new DOMException("timeout", "TimeoutError");
+		};
+		expect(await requestKroki(timeout, SERVER, "d2", "a", 1_000)).toEqual({
 			kind: "error",
-			failure: { reason: "timeout", timeoutMs: 1000 },
+			failure: { reason: "timeout", timeoutMs: 1_000 },
 		});
-		const network = fakeFetch(async () => {
-			throw new TypeError("fetch failed", {
-				cause: new Error("connect ECONNREFUSED 127.0.0.1:9"),
-			});
-		});
-		expect(await requestKroki(network, "http://127.0.0.1:9", "d2", "a", 1000)).toEqual({
+		const network: FetchLike = async () => {
+			throw new TypeError("fetch failed");
+		};
+		expect(await requestKroki(network, SERVER, "d2", "a", 1_000)).toEqual({
 			kind: "error",
-			failure: {
-				reason: "network",
-				detail: "fetch failed: connect ECONNREFUSED 127.0.0.1:9",
-			},
+			failure: { reason: "network" },
 		});
 	});
 });
 
-describe("KrokiCache", () => {
+describe("Kroki 缓存", () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
 
-	function setup(results: KrokiResult[]) {
-		let now = 0;
-		const request = vi.fn(async () => results.shift() ?? { kind: "svg" as const, svg: SVG });
+	it("完整键包含服务器、图类型和原文", () => {
+		expect(cacheKey(SERVER, "d2", "a")).toMatch(/^[a-f0-9]{64}$/);
+		expect(cacheKey(SERVER, "d2", "a")).not.toBe(cacheKey(SERVER, "mermaid", "a"));
+		expect(cacheKey(SERVER, "d2", "a")).not.toBe(cacheKey("other", "d2", "a"));
+	});
+
+	it("限制并发、合并重复请求，清空时取消在途和队列", async () => {
+		const signals: AbortSignal[] = [];
+		const request = vi.fn(
+			(_server: string, _type: string, _source: string, signal: AbortSignal) =>
+				new Promise<CachedResult>(resolve => {
+					signals.push(signal);
+					signal.addEventListener(
+						"abort",
+						() => resolve({ kind: "error", failure: { reason: "network" } }),
+						{ once: true }
+					);
+				})
+		);
 		const onUpdate = vi.fn();
-		const cache = new KrokiCache({ request, onUpdate, now: () => now });
-		return { cache, request, onUpdate, advance: (ms: number) => (now += ms) };
-	}
-
-	it("缓存键稳定, 且随服务器变化", () => {
-		expect(cacheKey("a", "d2", "x")).toBe(cacheKey("a", "d2", "x"));
-		expect(cacheKey("a", "d2", "x")).not.toBe(cacheKey("b", "d2", "x"));
-	});
-
-	it("未命中先返回 undefined, 在途请求合并为一次, 结果到达后防抖刷新一次", async () => {
-		const { cache, request, onUpdate } = setup([]);
-		expect(cache.lookup("s", "d2", "a")).toBeUndefined();
-		expect(cache.lookup("s", "d2", "a")).toBeUndefined();
-		expect(cache.lookup("s", "d2", "b")).toBeUndefined();
-		expect(request).toHaveBeenCalledTimes(2);
-		await vi.advanceTimersByTimeAsync(0);
+		const cache = new KrokiCache({ request, onUpdate });
+		for (let n = 0; n < 10; n++) cache.lookup(SERVER, "d2", String(n));
+		cache.lookup(SERVER, "d2", "0");
+		expect(request).toHaveBeenCalledTimes(4);
+		cache.clear();
+		expect(signals.every(signal => signal.aborted)).toBe(true);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(request).toHaveBeenCalledTimes(4);
 		expect(onUpdate).not.toHaveBeenCalled();
-		await vi.advanceTimersByTimeAsync(300);
-		expect(onUpdate).toHaveBeenCalledTimes(1);
-		expect(cache.lookup("s", "d2", "a")).toEqual({ kind: "svg", svg: SVG });
-		expect(request).toHaveBeenCalledTimes(2);
 	});
 
-	it("网络错误 30 秒后过期并重新请求, 图源错误一直保留", async () => {
-		const network: KrokiResult = {
-			kind: "error",
-			failure: { reason: "network", detail: "down" },
-		};
-		const http: KrokiResult = {
-			kind: "error",
-			failure: { reason: "http", status: 400, detail: "bad" },
-		};
-		const { cache, request, advance } = setup([network, http]);
-		cache.lookup("s", "d2", "net");
-		cache.lookup("s", "d2", "src");
+	it("释放预览当前帧移除的请求，保留其他预览仍使用的请求", async () => {
+		const signals = new Map<string, AbortSignal>();
+		const request = (_server: string, _type: string, source: string, signal: AbortSignal) =>
+			new Promise<CachedResult>(resolve => {
+				signals.set(source, signal);
+				signal.addEventListener(
+					"abort",
+					() => resolve({ kind: "error", failure: { reason: "network" } }),
+					{ once: true }
+				);
+			});
+		const cache = new KrokiCache({ request, onUpdate: vi.fn() });
+		const first = {};
+		const second = {};
+		cache.withPreview(first, () => {
+			cache.lookup(SERVER, "d2", "shared");
+			cache.lookup(SERVER, "d2", "removed");
+		});
+		cache.withPreview(second, () => cache.lookup(SERVER, "d2", "shared"));
+		cache.withPreview(first, () => "");
+		expect(signals.get("removed")?.aborted).toBe(true);
+		expect(signals.get("shared")?.aborted).toBe(false);
+		cache.withPreview(second, () => "");
+		expect(signals.get("shared")?.aborted).toBe(true);
+	});
+
+	it("单个预览的 320 张图跨刷新可取回菜单，移除后释放访问", async () => {
+		const request = vi.fn(async (_server, _type, _source, _signal, id) => resultFor(id));
+		const onUpdate = vi.fn();
+		const cache = new KrokiCache({ request, onUpdate });
+		const owner = {};
+		const keys = Array.from({ length: 320 }, (_, i) => String(i));
+		cache.withPreview(owner, () => keys.forEach(key => cache.lookup(SERVER, "d2", key)));
+		await vi.advanceTimersByTimeAsync(300);
+		expect(onUpdate).toHaveBeenCalledOnce();
+		cache.withPreview(owner, () =>
+			keys.forEach(key => {
+				expect(cache.lookup(SERVER, "d2", key)?.kind).toBe("svg");
+				expect(cache.source(cacheKey(SERVER, "d2", key))?.svg).toBe(SVG);
+			})
+		);
+		expect(request).toHaveBeenCalledTimes(320);
+		cache.withPreview(owner, () => "");
+		expect(cache.source(cacheKey(SERVER, "d2", "0"))).toBeUndefined();
+	});
+
+	it("超出活跃条目上限会稳定报错，释放后可恢复", async () => {
+		const owner = {};
+		const request = vi.fn(async (_server, _type, _source, _signal, id) => resultFor(id));
+		const cache = new KrokiCache({ request, onUpdate: vi.fn() });
+		cache.withPreview(owner, () => {
+			for (let n = 0; n < 1024; n++) cache.lookup(SERVER, "d2", String(n));
+			expect(cache.lookup(SERVER, "d2", "full")).toEqual({
+				kind: "error",
+				failure: { reason: "capacity" },
+			});
+		});
+		cache.withPreview(owner, () => "");
+		expect(cache.withPreview(owner, () => cache.lookup(SERVER, "d2", "full"))).toBeUndefined();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(cache.lookup("s", "d2", "net")).toEqual(network);
-		advance(30_001);
-		expect(cache.lookup("s", "d2", "net")).toBeUndefined();
-		expect(cache.lookup("s", "d2", "src")).toEqual(http);
+		expect(cache.withPreview(owner, () => cache.lookup(SERVER, "d2", "full"))?.kind).toBe(
+			"svg"
+		);
+	});
+
+	it("限流、网络故障等暂时错误到期后重试，拒绝的图源保留失败结果", async () => {
+		let now = 0;
+		const request = vi.fn(async (_server, _type, source, _signal, id): Promise<CachedResult> =>
+			source === "syntax" || now === 0
+				? {
+						kind: "error",
+						failure: {
+							reason: "http",
+							status: source === "syntax" ? 400 : 503,
+							detail: "",
+						},
+					}
+				: resultFor(id)
+		);
+		const cache = new KrokiCache({ request, onUpdate: vi.fn(), now: () => now });
+		cache.lookup(SERVER, "d2", "retry");
+		cache.lookup(SERVER, "d2", "syntax");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(cache.lookup(SERVER, "d2", "retry")?.kind).toBe("error");
+		now = 30_001;
+		expect(cache.lookup(SERVER, "d2", "retry")).toBeUndefined();
+		expect(cache.lookup(SERVER, "d2", "syntax")?.kind).toBe("error");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(cache.lookup(SERVER, "d2", "retry")?.kind).toBe("svg");
 		expect(request).toHaveBeenCalledTimes(3);
 	});
 
-	it("HTTP 429 与 5xx 视为暂时性错误, 30 秒后允许重试", async () => {
-		const { cache, request, advance } = setup([
-			{ kind: "error", failure: { reason: "http", status: 503, detail: "down" } },
-			{ kind: "svg", svg: SVG },
-		]);
-		cache.lookup("s", "d2", "a");
+	it("活跃结果占满字节预算时保留已显示的图，释放后可加载另一张图", async () => {
+		const request = vi.fn(
+			async (_server, type, _source, _signal, id): Promise<CachedResult> => ({
+				kind: "svg",
+				image: { src: "a".repeat(17 * 1024 * 1024) },
+				diagram: { id, type, svg: SVG },
+			})
+		);
+		const cache = new KrokiCache({ request, onUpdate: vi.fn() });
+		const first = {};
+		const second = {};
+		cache.withPreview(first, () => cache.lookup(SERVER, "d2", "first"));
+		cache.withPreview(second, () => cache.lookup(SERVER, "d2", "second"));
 		await vi.advanceTimersByTimeAsync(0);
-		expect(cache.lookup("s", "d2", "a")).toEqual({
+		expect(cache.source(cacheKey(SERVER, "d2", "first"))?.svg).toBe(SVG);
+		expect(cache.withPreview(second, () => cache.lookup(SERVER, "d2", "second"))).toEqual({
 			kind: "error",
-			failure: { reason: "http", status: 503, detail: "down" },
+			failure: { reason: "capacity" },
 		});
-		advance(30_001);
-		expect(cache.lookup("s", "d2", "a")).toBeUndefined();
+		cache.withPreview(first, () => "");
+		expect(
+			cache.withPreview(second, () => cache.lookup(SERVER, "d2", "second"))
+		).toBeUndefined();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(cache.lookup("s", "d2", "a")).toEqual({ kind: "svg", svg: SVG });
-		expect(request).toHaveBeenCalledTimes(2);
-	});
-
-	it("活跃图表数超过缓存容量时不会互相淘汰驱动重新请求", async () => {
-		let now = 0;
-		const request = vi.fn(async (_server: string, _type: string, source: string) => ({
-			kind: "svg" as const,
-			svg: SVG + source,
-		}));
-		const cache = new KrokiCache({ request, onUpdate: () => {}, now: () => now });
-		const sources = Array.from({ length: 201 }, (_, i) => `d${i}`);
-		for (const source of sources) cache.lookup("s", "d2", source);
-		await vi.advanceTimersByTimeAsync(0);
-		expect(request).toHaveBeenCalledTimes(201);
-		// 防抖刷新触发后重新渲染: 历史缓存只留 200 条, 但活跃集合保住了全部图
-		await vi.advanceTimersByTimeAsync(300);
-		for (const source of sources)
-			expect(cache.lookup("s", "d2", source)).toEqual({ kind: "svg", svg: SVG + source });
-		expect(request).toHaveBeenCalledTimes(201);
-		// 长时间不再查看后活跃条目移出, 淘汰的图才重新请求
-		now += 10 * 60_001;
-		const evicted = sources[0] as string;
-		cache.lookup("s", "d2", evicted);
-		expect(request).toHaveBeenCalledTimes(202);
-	});
-
-	it("清空后丢弃在途请求的结果", async () => {
-		const { cache, onUpdate } = setup([]);
-		cache.lookup("s", "d2", "a");
-		cache.clear();
-		await vi.advanceTimersByTimeAsync(1000);
-		expect(onUpdate).not.toHaveBeenCalled();
+		expect(cache.source(cacheKey(SERVER, "d2", "second"))?.svg).toBe(SVG);
 	});
 });
 
-describe("Kroki 渲染器", () => {
+describe("Kroki 渲染入口", () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
 
-	const messages = {
-		pending: () => "Rendering…",
-		invalidServer: (raw: string) => `Invalid server ${raw}`,
-		failure: () => "Kroki failed <bad>",
-		alt: (type: string) => `${type} diagram`,
-	};
-
-	function setup(settings: Partial<KrokiSettings>, result: KrokiResult) {
-		const cache = new KrokiCache({
-			request: async (server, type, source) =>
-				prepareResult(result, krokiPrefix(server, type, source)),
-			onUpdate: () => {},
-		});
-		const full: KrokiSettings = {
+	function setup(settings: Partial<KrokiSettings> = {}, builtinAvailable = false) {
+		const request = vi.fn(async (_server, type, _source, _signal, id) => resultFor(id, type));
+		const cache = new KrokiCache({ request, onUpdate: vi.fn() });
+		const current: KrokiSettings = {
 			enabled: true,
-			server: "https://kroki.io",
-			rawServer: "https://kroki.io",
-			languages: resolveKrokiLanguages(undefined),
+			server: SERVER,
+			timeoutMs: 15_000,
 			darkMode: false,
+			languages: resolveKrokiLanguages({ mm: "mermaid" }),
 			...settings,
 		};
-		const { md, finish } = createPreviewMd();
-		installFenceRouter(md, [createKrokiRenderer(() => full, cache, messages)]);
-		return finish();
-	}
-
-	const SOURCE = "```dot\ndigraph{a->b}\n```\n";
-
-	it("先输出占位, 结果到达后输出内联 SVG, 重复的图 id 不冲突", async () => {
-		const md = setup(
-			{},
-			{ kind: "svg", svg: '<?xml version="1.0"?><svg viewBox="0 0 1 1"><g id="n"/></svg>' }
-		);
-		expect(md.render(SOURCE)).toContain(
-			'<div data-line="0" class="code-line mtk-kroki mtk-kroki-pending">Rendering…</div>'
-		);
-		await vi.advanceTimersByTimeAsync(0);
-		const html = md.render(SOURCE + "\n" + SOURCE);
-		const base = krokiPrefix("https://kroki.io", "graphviz", "digraph{a->b}\n");
-		expect(html).toContain(
-			`<div data-line="0" class="code-line mtk-kroki" data-mtk-type="graphviz"><svg role="img" aria-label="graphviz diagram" id="${base}" width="1" height="1" viewBox="0 0 1 1" style="max-width:100%;height:auto;overflow:visible"><style>#${base} text`
-		);
-		expect(html).toContain(`<g id="${base}-n"/></svg></div>`);
-		expect(html).toContain(`aria-label="graphviz diagram" id="${base}-1"`);
-		expect(html).toContain(`<g id="${base}-1-n"/>`);
-		expect(html).not.toContain("<?xml");
-	});
-
-	it("返回内容不是 SVG 时按失败处理", async () => {
-		const md = setup({}, { kind: "svg", svg: "<html>proxy</html>" });
-		md.render(SOURCE);
-		await vi.advanceTimersByTimeAsync(0);
-		expect(md.render(SOURCE)).toContain("Kroki failed &lt;bad&gt;");
-	});
-
-	it("darkMode 开启时容器带反相标记, 默认不带", async () => {
-		const dark = setup({ darkMode: true }, { kind: "svg", svg: SVG });
-		dark.render(SOURCE);
-		await vi.advanceTimersByTimeAsync(0);
-		expect(dark.render(SOURCE)).toMatch(/class="code-line mtk-kroki mtk-kroki-dark"/);
-		const light = setup({}, { kind: "svg", svg: SVG });
-		light.render(SOURCE);
-		await vi.advanceTimersByTimeAsync(0);
-		expect(light.render(SOURCE)).toMatch(/class="code-line mtk-kroki"/);
-		expect(light.render(SOURCE)).not.toContain("mtk-kroki-dark");
-	});
-
-	it("失败时输出转义后的错误块与源码", async () => {
-		const md = setup({}, { kind: "error", failure: { reason: "not-svg" } });
-		md.render(SOURCE);
-		await vi.advanceTimersByTimeAsync(0);
-		const html = md.render(SOURCE);
-		expect(html).toContain("Kroki failed &lt;bad&gt;");
-		expect(html).toContain("<code>digraph{a-&gt;b}\n</code>");
-	});
-
-	it("服务器地址非法时不发请求, 直接提示", () => {
-		const md = setup({ server: undefined, rawServer: "kroki" }, { kind: "svg", svg: SVG });
-		expect(md.render(SOURCE)).toContain("Invalid server kroki");
-	});
-
-	it("关闭开关或未登记的语言交还原始代码块", () => {
-		expect(setup({ enabled: false }, { kind: "svg", svg: SVG }).render(SOURCE)).toContain(
-			"language-dot"
-		);
-		expect(setup({}, { kind: "svg", svg: SVG }).render("```js\n1\n```\n")).toContain(
-			"language-js"
-		);
-	});
-
-	it("按固定类型渲染时不查语言表, 关闭 Kroki 时不接管", async () => {
-		const requested: string[] = [];
-		const cache = new KrokiCache({
-			request: async (_server, type) => {
-				requested.push(type);
-				return { kind: "svg", svg: SVG };
-			},
-			onUpdate: () => {},
-		});
-		const settings: KrokiSettings = {
-			enabled: true,
-			server: "https://kroki.io",
-			rawServer: "https://kroki.io",
-			languages: resolveKrokiLanguages(undefined),
-			darkMode: false,
-		};
-		const renderMermaid = createKrokiTypeRenderer("mermaid", () => settings, cache, messages);
-		const { md, finish } = createPreviewMd();
-		installFenceRouter(md, [renderMermaid]);
-		const view = finish();
-		expect(view.render("```mermaid\npie\n```\n")).toContain("mtk-kroki-pending");
-		expect(requested).toEqual(["mermaid"]);
-		const disabled = createKrokiTypeRenderer(
-			"mermaid",
-			() => ({ ...settings, enabled: false }),
-			cache,
-			messages
-		);
-		expect(
-			disabled({
-				lang: "mermaid",
-				source: "pie",
-				token: md.parse("```mermaid\npie\n```", {})[0]!,
-				env: {},
-			})
-		).toBeUndefined();
-	});
-});
-
-describe("Kroki 图表选项", () => {
-	it("按图类型把选项作为请求头发送", async () => {
-		let headers: Record<string, string> = {};
-		const fetchImpl: FetchLike = async (_url, init) => {
-			headers = init.headers;
-			return { ok: true, status: 200, text: async () => SVG };
-		};
-		await requestKroki(fetchImpl, "https://kroki.io", "d2", "a -> b", 5000, { pad: "20" });
-		expect(headers["Kroki-Diagram-Options-pad"]).toBe("20");
-		await requestKroki(fetchImpl, "https://kroki.io", "graphviz", "digraph{}", 5000);
-		expect(Object.keys(headers).filter(name => name.startsWith("Kroki-"))).toEqual([]);
-	});
-});
-
-describe("图表 </> 菜单", () => {
-	it("Kroki 图带菜单, 登记的是引擎输出的原始 SVG", async () => {
-		vi.useFakeTimers();
-		const raw =
-			'<?xml version="1.0"?><svg viewBox="0 0 1 1"><text font-family="Times" textLength="9">a</text></svg>';
-		const cache = new KrokiCache({
-			request: async (server, type, source) =>
-				prepareResult({ kind: "svg", svg: raw }, krokiPrefix(server, type, source)),
-			onUpdate: () => {},
-		});
-		const registered: Array<{ id: string; type: string; svg: string }> = [];
-		const tools = (source: { id: string; type: string; svg: string }) => {
-			registered.push(source);
-			return `<details class="mtk-diagram-tools">${source.id}</details>`;
-		};
-		const settings: KrokiSettings = {
-			enabled: true,
-			server: "https://kroki.io",
-			rawServer: "https://kroki.io",
-			languages: resolveKrokiLanguages(undefined),
-			darkMode: false,
-		};
+		const tools = vi.fn(() => '<details class="menu"></details>');
 		const { md, finish } = createPreviewMd();
 		installFenceRouter(md, [
-			createKrokiRenderer(
-				() => settings,
-				cache,
-				{ pending: () => "…", invalidServer: () => "", failure: () => "", alt: t => t },
-				tools
+			createMermaidRenderer(
+				() => ({ builtinAvailable }),
+				createKrokiRenderer(
+					() => current,
+					cache,
+					{
+						pending: () => "Rendering…",
+						invalidServer: () => "Invalid server",
+						invalidTimeout: () => "Invalid timeout",
+						failure: () => "Failed <test>",
+						alt: type => `${type} diagram`,
+					},
+					tools
+				)
 			),
 		]);
-		const view = finish();
-		view.render("```dot\nx\n```\n");
+		return { md: finish(), request, tools };
+	}
+
+	const fence = (lang: string) => ["```" + lang, "pie", "```", ""].join("\n");
+
+	it("内置可用时跳过 Mermaid 映射，显式禁用时跳过回退", () => {
+		const builtin = setup({ languages: resolveKrokiLanguages({ mermaid: "d2" }) }, true);
+		expect(builtin.md.render(fence("mermaid"))).toContain("language-mermaid");
+		expect(builtin.request).not.toHaveBeenCalled();
+		const disabled = setup({ languages: resolveKrokiLanguages({ mermaid: "" }) });
+		expect(disabled.md.render(fence("mermaid"))).toContain("language-mermaid");
+		expect(disabled.request).not.toHaveBeenCalled();
+	});
+
+	it("别名和 Mermaid 回退走同一缓存，显示隔离图片并导出原始 SVG", async () => {
+		const { md, request, tools } = setup({ darkMode: true });
+		const source = fence("mermaid") + "\n" + fence("mm");
+		expect(md.render(source)).toContain("mtk-kroki-pending");
 		await vi.advanceTimersByTimeAsync(0);
-		const html = view.render("```dot\nx\n```\n");
-		const base = krokiPrefix("https://kroki.io", "graphviz", "x\n");
-		expect(html).toContain(
-			`data-mtk-type="graphviz"><details class="mtk-diagram-tools">${base}</details><svg`
-		);
-		expect(registered.at(-1)).toEqual({ id: base, type: "graphviz", svg: raw });
-		expect(html).toContain('textLength="9"');
-		vi.useRealTimers();
+		const html = md.render(source);
+		expect(html.match(/<img src="data:image\/svg\+xml;base64,/g)).toHaveLength(2);
+		expect(html).toContain('alt="mermaid diagram" width="42"');
+		expect(html).toContain("mtk-kroki-dark");
+		expect(html).not.toContain("<svg");
+		expect(tools).toHaveBeenCalledWith({
+			id: cacheKey(SERVER, "mermaid", "pie\n"),
+			type: "mermaid",
+			svg: SVG,
+		});
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it("配置非法时明确提示并禁止发请求", () => {
+		const server = setup({ server: undefined });
+		const timeout = setup({ timeoutMs: undefined });
+		expect(server.md.render(fence("d2"))).toContain("Invalid server");
+		expect(timeout.md.render(fence("d2"))).toContain("Invalid timeout");
+		expect(server.request).not.toHaveBeenCalled();
+		expect(timeout.request).not.toHaveBeenCalled();
 	});
 });

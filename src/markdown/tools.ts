@@ -2,7 +2,7 @@ import { escapeHtml } from "./html";
 
 /** 一张已渲染图表的原始 SVG, 供 `</>` 菜单复制, 另存与单独查看。 */
 export interface DiagramSource {
-	/** 同一张图稳定的标识(源码与主题或服务器不变时不变), 也用作文件名的一部分。 */
+	/** 由服务器、图类型和完整源码计算的缓存键。 */
 	readonly id: string;
 	/** 图表类型, 例: `mermaid`, `plantuml`。 */
 	readonly type: string;

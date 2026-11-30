@@ -1,9 +1,10 @@
 /**
  * 围栏代码块语言名到 Kroki 图类型的映射。
  *
- * 不含 `mermaid`(由内置渲染负责, 不可用时才按 Kroki 的 mermaid 兜底)与 `math`(内置 KaTeX 负责)。
+ * Mermaid 仅在宿主渲染器不可用时使用这个默认映射。
  */
 export const DEFAULT_KROKI_LANGUAGES: Readonly<Record<string, string>> = {
+	mermaid: "mermaid",
 	plantuml: "plantuml",
 	puml: "plantuml",
 	c4plantuml: "c4plantuml",
@@ -59,8 +60,8 @@ export function resolveKrokiLanguages(overrides: unknown): ReadonlyMap<string, s
 		const key = lang.trim().toLowerCase();
 		const value = type.trim().toLowerCase();
 		if (!key) continue;
-		if (value) languages.set(key, value);
-		else languages.delete(key);
+		if (!value) languages.delete(key);
+		else if (/^[a-z0-9][a-z0-9_-]*$/.test(value)) languages.set(key, value);
 	}
 	return languages;
 }
@@ -75,6 +76,26 @@ export function normalizeServer(raw: unknown): string | undefined {
 		return undefined;
 	}
 	if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-	if (url.search || url.hash) return undefined;
+	if (url.username || url.password || /[?#]/.test(url.href)) return undefined;
 	return url.href.replace(/\/+$/, "");
+}
+
+interface ServerSetting {
+	readonly globalValue?: unknown;
+	readonly defaultValue?: unknown;
+	readonly workspaceValue?: unknown;
+	readonly workspaceFolderValue?: unknown;
+}
+
+export function resolveServer(setting: ServerSetting | undefined): string | undefined {
+	if (setting?.globalValue !== undefined) return normalizeServer(setting.globalValue);
+	const fallback = normalizeServer(setting?.defaultValue);
+	const workspace =
+		setting?.workspaceFolderValue === undefined
+			? setting?.workspaceValue
+			: setting.workspaceFolderValue;
+	// 只有工作区配置了自有服务器时，不能静默切到公开默认服务。
+	return workspace === undefined || normalizeServer(workspace) === fallback
+		? fallback
+		: undefined;
 }

@@ -33,9 +33,8 @@ describe("mermaid 交给内置渲染或 Kroki 兜底", () => {
 		expect(html).toContain("language-mermaid");
 	});
 
-	it("其他语言不接管", () => {
+	it("其他语言交给同一个 Kroki 入口", () => {
 		const html = render({ builtinAvailable: false }, fence("plantuml", "@startuml\n@enduml"));
-		expect(html).toContain("language-plantuml");
-		expect(html).not.toContain("fallback");
+		expect(html).toContain('<div class="fallback">@startuml</div>');
 	});
 });

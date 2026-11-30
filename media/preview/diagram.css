@@ -1,4 +1,4 @@
-/* 本扩展渲染的图表块: Kroki 内联 SVG, 占位与错误块。 */
+/* Kroki 图表、占位与错误块。 */
 
 .mtk-kroki {
 	margin: 16px 0;
@@ -6,7 +6,9 @@
 }
 
 /* 多数 Kroki 引擎只输出黑线白底, 统一放在白底卡片上, 深色主题下依然可读。 */
-.mtk-kroki > svg {
+.mtk-kroki > img {
+	max-width: 100%;
+	height: auto;
 	padding: 16px;
 	border-radius: 6px;
 	background: #fff;
@@ -15,8 +17,8 @@
 
 /* markdownToolkit.kroki.darkMode 开启时, 深色主题下整卡反相再加色相旋转, 图表融入编辑器底色;
    反相只作用于 SVG(含白底), 右上角菜单保持主题原生配色。 */
-.vscode-dark .mtk-kroki-dark > svg,
-.vscode-high-contrast .mtk-kroki-dark > svg {
+.vscode-dark .mtk-kroki-dark > img,
+.vscode-high-contrast .mtk-kroki-dark > img {
 	filter: invert(1) hue-rotate(180deg);
 }
 

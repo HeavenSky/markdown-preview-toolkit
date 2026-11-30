@@ -1,48 +1,89 @@
-/** 本模块用到的 fetch 子集, 测试里注入假实现。 */
+import { normalizeServer } from "./languages";
+
+export const MIN_TIMEOUT_MS = 1_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ERROR_BYTES = 4 * 1024;
+const MAX_REDIRECTS = 3;
+export const MAX_SOURCE_BYTES = 256 * 1024;
+
 export type FetchLike = (
 	url: string,
-	init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }
-) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+	init: {
+		method: string;
+		headers: Record<string, string>;
+		body: string;
+		signal: AbortSignal;
+		redirect: "manual";
+	}
+) => Promise<Pick<Response, "ok" | "status" | "headers" | "body">>;
 
 export type KrokiFailure =
 	| { readonly reason: "http"; readonly status: number; readonly detail: string }
 	| { readonly reason: "timeout"; readonly timeoutMs: number }
-	| { readonly reason: "network"; readonly detail: string }
-	| { readonly reason: "not-svg" };
+	| { readonly reason: "network" | "not-svg" | "redirect" | "too-large" | "capacity" };
 
 export type KrokiResult =
-	| {
-			readonly kind: "svg";
-			/** 预览里显示的 SVG; 经 `prepareResult` 处理后是显示副本。 */
-			readonly svg: string;
-			/** 引擎输出的原始 SVG, 只在经过 `prepareResult` 后存在。 */
-			readonly source?: string;
-	  }
+	| { readonly kind: "svg"; readonly svg: string }
 	| { readonly kind: "error"; readonly failure: KrokiFailure };
 
-/** 网络不可达, 超时, 限流与服务端暂时不可用是暂时性的, 过期后应重试; 明确拒绝的图源错误不是。 */
-export function isTransient(failure: KrokiFailure): boolean {
-	if (failure.reason === "timeout" || failure.reason === "network") return true;
-	if (failure.reason === "http")
-		return failure.status === 429 || (failure.status >= 500 && failure.status <= 599);
-	return false;
+export function validTimeout(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= MIN_TIMEOUT_MS &&
+		value <= MAX_TIMEOUT_MS
+	);
 }
 
-/**
- * 以 `POST {server}/{type}/svg` 请求 Kroki 渲染。
- *
- * 用 POST 而不是把源码编码进 URL: Kroki 默认限制 URI 长度为 4096, 大图会被拒。
- */
+export function isTransient(failure: KrokiFailure): boolean {
+	if (failure.reason === "timeout" || failure.reason === "network") return true;
+	return failure.reason === "http" && (failure.status === 429 || failure.status >= 500);
+}
+
+async function readBody(body: Response["body"], limit: number): Promise<string | undefined> {
+	if (!body) return "";
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	const parts: string[] = [];
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) return parts.join("") + decoder.decode();
+			bytes += value.byteLength;
+			if (bytes > limit) {
+				await reader.cancel();
+				return undefined;
+			}
+			parts.push(decoder.decode(value, { stream: true }));
+		}
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 export async function requestKroki(
 	fetchImpl: FetchLike,
 	server: string,
 	type: string,
 	source: string,
 	timeoutMs: number,
-	options: Readonly<Record<string, string>> = {}
+	options: Readonly<Record<string, string>> = {},
+	cancellation?: AbortSignal
 ): Promise<KrokiResult> {
-	try {
-		const response = await fetchImpl(`${server}/${encodeURIComponent(type)}/svg`, {
+	const approved = normalizeServer(server);
+	if (!approved || !/^[a-z0-9][a-z0-9_-]*$/.test(type) || !validTimeout(timeoutMs))
+		return { kind: "error", failure: { reason: "network" } };
+	if (Buffer.byteLength(source) > MAX_SOURCE_BYTES)
+		return { kind: "error", failure: { reason: "too-large" } };
+
+	const endpoint = new URL(approved);
+	endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, "")}/${type}/svg`;
+	const timeout = AbortSignal.timeout(timeoutMs);
+	const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
+	const send = (url: URL) =>
+		fetchImpl(url.href, {
 			method: "POST",
 			headers: {
 				"Content-Type": "text/plain; charset=utf-8",
@@ -55,26 +96,45 @@ export async function requestKroki(
 				),
 			},
 			body: source,
-			signal: AbortSignal.timeout(timeoutMs),
+			redirect: "manual",
+			signal,
 		});
-		const body = await response.text();
+	try {
+		let url = endpoint;
+		let response = await send(url);
+		for (let redirects = 0; response.status >= 300 && response.status < 400; redirects++) {
+			await response.body?.cancel();
+			const location = response.headers.get("location");
+			const target =
+				location && URL.canParse(location, url) ? new URL(location, url) : undefined;
+			if (
+				redirects === MAX_REDIRECTS ||
+				(response.status !== 307 && response.status !== 308) ||
+				!target ||
+				target.protocol !== endpoint.protocol ||
+				target.origin !== endpoint.origin ||
+				target.username ||
+				target.password
+			)
+				return { kind: "error", failure: { reason: "redirect" } };
+			url = target;
+			response = await send(url);
+		}
+		const body = await readBody(
+			response.body,
+			response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES
+		);
 		if (!response.ok) {
 			return {
 				kind: "error",
-				failure: { reason: "http", status: response.status, detail: body.trim() },
+				failure: { reason: "http", status: response.status, detail: body?.trim() ?? "" },
 			};
 		}
-		if (!/<svg[\s>]/.test(body)) return { kind: "error", failure: { reason: "not-svg" } };
+		if (body === undefined) return { kind: "error", failure: { reason: "too-large" } };
 		return { kind: "svg", svg: body };
 	} catch (error) {
-		if (error instanceof Error && error.name === "TimeoutError") {
+		if (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"))
 			return { kind: "error", failure: { reason: "timeout", timeoutMs } };
-		}
-		const cause =
-			error instanceof Error && error.cause instanceof Error
-				? `: ${error.cause.message}`
-				: "";
-		const detail = error instanceof Error ? `${error.message}${cause}` : String(error);
-		return { kind: "error", failure: { reason: "network", detail } };
+		return { kind: "error", failure: { reason: "network" } };
 	}
 }

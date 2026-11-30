@@ -1,7 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { describe, expect, it } from "vitest";
 import {
-	type PreviewConfig,
 	type TocSettings,
 	buildTocList,
 	collectHeadings,
@@ -13,17 +12,12 @@ import { createPreviewMd } from "./markdown-helpers";
 
 const LABELS = { title: "Contents", toggle: "Toggle" };
 
-function render(
-	markdown: string,
-	settings: Partial<TocSettings> = {},
-	config: PreviewConfig = { tocSidebar: true }
-): string {
+function render(markdown: string, settings: Partial<TocSettings> = {}): string {
 	const { md, finish } = createPreviewMd();
 	installToc(
 		md,
 		() => ({ minLevel: 1, maxLevel: 3, sidebar: true, ...settings }),
-		() => LABELS,
-		() => config
+		() => LABELS
 	);
 	return finish().render(markdown);
 }
@@ -50,7 +44,7 @@ describe("[TOC] 标记", () => {
 		expect(html).not.toContain(marker);
 	});
 
-	it.each(["Intro [TOC] here", "[TOC]\nfollowed by text", "    [TOC]", "[TOC]]"])(
+	it.each(["Intro [TOC] here", "[TOC]\nfollowed by text", "    [TOC]", "[TOC]\n---", "[TOC]]"])(
 		"不识别: %s",
 		source => {
 			const html = render(`# A\n\n${source}\n\n## B\n`);
@@ -129,7 +123,7 @@ describe("目录生成", () => {
 	});
 });
 
-describe("悬浮目录栏与配置桥", () => {
+describe("悬浮目录栏", () => {
 	it("标题不少于 2 个时追加目录栏", () => {
 		const html = render(DOC);
 		expect(html).toContain('<nav class="mtk-toc-sidebar" aria-label="Contents">');
@@ -141,12 +135,12 @@ describe("悬浮目录栏与配置桥", () => {
 		expect(render(DOC, { sidebar: false })).not.toContain("mtk-toc-sidebar");
 	});
 
-	it("配置桥是合法的转义 JSON", () => {
-		const html = render(DOC, {}, { tocSidebar: true, codeCopy: false });
-		const raw =
-			html.match(/<div id="mtk-preview-config" hidden data-config="([^"]*)">/)?.[1] ?? "";
-		const json = raw.replace(/&quot;/g, '"').replace(/&amp;/g, "&");
-		expect(JSON.parse(json)).toEqual({ tocSidebar: true, codeCopy: false });
+	it("保留正文中的普通 HTML 注释，同时在真实标记处生成目录", () => {
+		const comment = "<!--markdown-toolkit:toc-->";
+		const html = render(`# A\n\n${comment}\n\n[TOC]\n## B\n`);
+		expect(html).toContain(comment);
+		expect(html).toContain('class="code-line mtk-toc"><ul>');
+		expect(html).not.toContain("mtk-preview-config");
 	});
 
 	it("重复渲染同一批 token 输出一致", () => {
@@ -154,8 +148,7 @@ describe("悬浮目录栏与配置桥", () => {
 		installToc(
 			md,
 			() => ({ minLevel: 1, maxLevel: 3, sidebar: true }),
-			() => LABELS,
-			() => ({ tocSidebar: true })
+			() => LABELS
 		);
 		finish();
 		const tokens = md.parse(DOC, {});

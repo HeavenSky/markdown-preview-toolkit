@@ -1,76 +1,100 @@
-// 预览脚本: 悬浮目录栏的折叠与当前章节高亮。
-// 目录 HTML 由扩展在渲染时生成; 预览内容更新后 DOM 会被增量替换, 因此状态存在脚本内存里,
-// 每次 `vscode.markdown.updateContent` 之后重新应用。
-
+// 预览内容增量替换时保留用户选过的折叠状态。
 const NARROW_WIDTH_PX = 900;
 const ACTIVE_OFFSET_PX = 80;
 
-/** 用户手动切换过的折叠状态; 未切换过时按窗口宽度决定。 */
 let collapsed;
+let nav;
+let active;
+let headings = [];
+let needsIndex = true;
 let frame = 0;
 
-function sidebar() {
-	return document.querySelector(".mtk-toc-sidebar");
-}
-
-function applyCollapsed(nav) {
+function applyCollapsed() {
 	const value = collapsed ?? window.innerWidth < NARROW_WIDTH_PX;
 	nav.classList.toggle("is-collapsed", value);
 	nav.querySelector(".mtk-toc-sidebar-toggle")?.setAttribute("aria-expanded", String(!value));
 }
 
 function targetOf(link) {
-	const id = decodeURIComponent(link.getAttribute("href").slice(1));
-	return document.getElementById(id);
+	const fragment = link.getAttribute("href").slice(1);
+	const direct = document.getElementById(fragment);
+	if (direct) return direct;
+	try {
+		return document.getElementById(decodeURIComponent(fragment));
+	} catch {
+		return null;
+	}
+}
+
+function updateIndex() {
+	headings = [];
+	for (const link of nav.querySelectorAll('a[href^="#"]')) {
+		const target = targetOf(link);
+		if (target)
+			headings.push({ link, top: target.getBoundingClientRect().top + window.scrollY });
+	}
+	headings.sort((a, b) => a.top - b.top);
+	needsIndex = false;
 }
 
 function highlight() {
 	frame = 0;
-	const nav = sidebar();
-	if (!nav) return;
-	let active;
-	for (const link of nav.querySelectorAll('a[href^="#"]')) {
-		const target = targetOf(link);
-		if (target && target.getBoundingClientRect().top <= ACTIVE_OFFSET_PX) active = link;
+	if (!nav?.isConnected || nav.classList.contains("is-collapsed")) return;
+	if (needsIndex) updateIndex();
+
+	const scroller = document.scrollingElement;
+	const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+	const atBottom = maxScroll > 0 && window.scrollY >= maxScroll - 1;
+	let lo = 0;
+	let hi = headings.length;
+	if (atBottom) lo = hi;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (headings[mid].top <= window.scrollY + ACTIVE_OFFSET_PX) lo = mid + 1;
+		else hi = mid;
 	}
-	for (const link of nav.querySelectorAll("a.is-active")) {
-		if (link !== active) link.classList.remove("is-active");
+	const next = headings[lo - 1]?.link;
+	if (active !== next) {
+		active?.classList.remove("is-active");
+		active = next;
+		active?.classList.add("is-active");
 	}
-	active?.classList.add("is-active");
 }
 
 function scheduleHighlight() {
-	if (!frame) frame = requestAnimationFrame(highlight);
+	if (!frame && nav?.isConnected && !nav.classList.contains("is-collapsed"))
+		frame = requestAnimationFrame(highlight);
+}
+
+function invalidateIndex() {
+	needsIndex = true;
+	scheduleHighlight();
 }
 
 function refresh() {
-	const nav = sidebar();
-	if (!nav) return;
-	applyCollapsed(nav);
-	scheduleHighlight();
+	nav = document.querySelector(".mtk-toc-sidebar");
+	if (nav) applyCollapsed();
+	invalidateIndex();
 }
 
 document.addEventListener("click", event => {
 	const toggle =
 		event.target instanceof Element ? event.target.closest(".mtk-toc-sidebar-toggle") : null;
-	const nav = toggle?.closest(".mtk-toc-sidebar");
-	if (!nav) return;
+	if (!nav || !toggle || !nav.contains(toggle)) return;
 	collapsed = !nav.classList.contains("is-collapsed");
-	applyCollapsed(nav);
+	applyCollapsed();
+	invalidateIndex();
 });
 
 window.addEventListener("scroll", scheduleHighlight, { passive: true });
 window.addEventListener("resize", refresh);
 window.addEventListener("vscode.markdown.updateContent", refresh);
-// 脚本可能在首次内容到达之后才执行, 错过那次更新事件; 目录栏节点出现或被替换时同样重新应用。
-// refresh 只改属性, 不改子节点, 不会再次触发本观察器。
-let pending = 0;
-new MutationObserver(() => {
-	if (!pending) {
-		pending = requestAnimationFrame(() => {
-			pending = 0;
-			refresh();
-		});
-	}
-}).observe(document.body, { childList: true, subtree: true });
+document.addEventListener("load", invalidateIndex, true);
+document.fonts?.addEventListener("loadingdone", invalidateIndex);
+new ResizeObserver(invalidateIndex).observe(document.body);
+new MutationObserver(refresh).observe(document.body, {
+	childList: true,
+	subtree: true,
+	characterData: true,
+});
 refresh();

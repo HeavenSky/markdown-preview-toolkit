@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-	buildToggleQuery,
-	parseToggleQuery,
-	planToggle,
-	toggleToken,
-} from "../src/features/taskList/line";
-import { type TaskRenderOptions, installTaskList } from "../src/features/taskList/rule";
+import { parseToggleQuery, toggleToken } from "../src/features/taskList/line";
+import { type TaskRenderOptions, installTaskList, taskAt } from "../src/features/taskList/rule";
 import { createPreviewMd } from "./markdown-helpers";
 
 const linking: TaskRenderOptions = {
@@ -43,18 +38,22 @@ describe("任务列表渲染", () => {
 		expect(html.match(/<li class="task-list-item code-line"/g)).toHaveLength(2);
 	});
 
-	it("嵌套列表与引用内的列表同样识别, 行号取列表项起始行", () => {
+	it("嵌套列表与引用内的列表同样识别", () => {
 		const html = render("- [ ] a\n  - [x] nested\n\n> 1. [ ] quoted\n");
 		expect(html).toContain("line=1&amp;checked=1");
 		expect(html).toContain("line=3&amp;checked=0");
 	});
 
-	it.each(["- [ ]a", "- text [ ] later", "- [] empty", "[ ] not a list", "- [y] other"])(
-		"不识别: %s",
-		source => {
-			expect(render(`${source}\n`)).not.toContain("task-list-item-checkbox");
-		}
-	);
+	it.each([
+		"- [ ]a",
+		"- [x]**bold**",
+		"- text [ ] later",
+		"- [] empty",
+		"[ ] not a list",
+		"- [y] other",
+	])("不识别: %s", source => {
+		expect(render(`${source}\n`)).not.toContain("task-list-item-checkbox");
+	});
 
 	it("关闭功能时原样输出标记", () => {
 		const html = render("- [X] done\n", { enabled: false, link: () => undefined });
@@ -82,40 +81,43 @@ describe("任务列表渲染", () => {
 });
 
 describe("源码回写", () => {
-	it("切换状态只替换标记里的那一个字符", () => {
-		expect(planToggle("- [ ] todo", false)).toEqual({ offset: 3, replacement: "x" });
-		expect(planToggle("  * [x] done", true)).toEqual({ offset: 5, replacement: " " });
-		expect(planToggle("> > 12) [X] quoted", true)).toEqual({ offset: 9, replacement: " " });
-	});
-
-	it("预览过期或不是任务行时拒绝", () => {
-		expect(planToggle("- [x] done", false)).toBeUndefined();
-		expect(planToggle("plain text", false)).toBeUndefined();
-		expect(planToggle("- [y] other", false)).toBeUndefined();
-	});
-
-	it("查询参数往返一致, 非法参数拒绝", () => {
-		const request = { doc: "file:///a b.md", line: 4, checked: true, token: "t1" };
-		expect(parseToggleQuery(buildToggleQuery(request))).toEqual(request);
-		expect(parseToggleQuery("doc=x&line=-1&checked=0&token=t")).toBeUndefined();
-		expect(parseToggleQuery("doc=x&line=1.5&checked=0&token=t")).toBeUndefined();
-		expect(parseToggleQuery("doc=x&line=1&checked=2&token=t")).toBeUndefined();
-		expect(parseToggleQuery("line=1&checked=0&token=t")).toBeUndefined();
-		expect(parseToggleQuery("doc=x&line=1&checked=0")).toBeUndefined();
-	});
-
-	it("操作标识只对同一会话内同一任务快照有效", () => {
-		const token = (text: string, checked = false, line = 3) =>
-			toggleToken("secret-1", "file:///a.md", line, checked, text);
-		expect(token("- [ ] A")).toBe(token("- [ ] A"));
-		expect(token("- [ ] A")).not.toBe(token("- [ ] B"));
-		expect(token("- [ ] A")).not.toBe(token("- [x] A", true));
-		expect(token("- [ ] A")).not.toBe(token("- [ ] A", false, 4));
-		expect(token("- [ ] A")).not.toBe(
-			toggleToken("secret-2", "file:///a.md", 3, false, "- [ ] A")
+	it("续行和引用定位到任务标记里的实际字符", () => {
+		const { md, finish } = createPreviewMd();
+		installTaskList(md, () => linking);
+		finish();
+		const source = "> 3) task parent\n\n>    -\n>      [X] nested \n";
+		const tokens = md.parse(source, {});
+		expect(taskAt(tokens, 3, 8)).toMatchObject({ line: 3, column: 8, checked: true });
+		expect(taskAt(tokens, 2, 8)).toBeUndefined();
+		expect(md.renderer.render(tokens, md.options, { doc: "file:///a.md" })).toContain(
+			"line=3&amp;checked=1"
 		);
-		expect(token("- [ ] A")).not.toBe(
-			toggleToken("secret-1", "file:///b.md", 3, false, "- [ ] A")
-		);
+		expect(taskAt(md.parse("```\n- [ ] example\n```", {}), 1, 3)).toBeUndefined();
+	});
+
+	it("结构化查询保留文档 URI 内的百分号与 Unicode 编码", () => {
+		const target = {
+			doc: "file:///a%20b/%E4%B8%AD%25%23.md",
+			version: 1,
+			line: 4,
+			column: 3,
+			checked: true,
+		};
+		const request = { ...target, token: toggleToken("secret-1", target) };
+		const transportedQuery = decodeURIComponent(encodeURIComponent(JSON.stringify(request)));
+		expect(parseToggleQuery(transportedQuery)).toEqual(request);
+		expect(parseToggleQuery(JSON.stringify({ ...request, column: -1 }))).toBeUndefined();
+		expect(parseToggleQuery(JSON.stringify({ ...request, version: 1.5 }))).toBeUndefined();
+		expect(parseToggleQuery(JSON.stringify({ ...request, token: "bad" }))).toBeUndefined();
+	});
+
+	it("勾选凭据绑定文档版本、标记位置、状态和当前文档实例", () => {
+		const target = { doc: "file:///a.md", version: 1, line: 3, column: 4, checked: false };
+		const token = toggleToken("secret-1", target);
+		expect(token).toBe(toggleToken("secret-1", target));
+		expect(token).not.toBe(toggleToken("secret-1", { ...target, version: 2 }));
+		expect(token).not.toBe(toggleToken("secret-1", { ...target, column: 5 }));
+		expect(token).not.toBe(toggleToken("secret-1", { ...target, checked: true }));
+		expect(token).not.toBe(toggleToken("secret-2", target));
 	});
 });

@@ -1,8 +1,12 @@
 /* 任务列表: 勾选框取代列表圆点, 与 GitHub 的 class 约定一致。 */
 
-/* 关闭任务列表功能时列表上仍有这个 class(在解析阶段加上), 只有真的渲染了勾选框才隐藏圆点。 */
-.contains-task-list:has(.task-list-item-checkbox) {
-	list-style-type: none;
+.task-list-item:has(
+		> .task-list-item-checkbox,
+		> p > .task-list-item-checkbox,
+		> .mtk-task-toggle,
+		> p > .mtk-task-toggle
+	)::marker {
+	content: "";
 }
 
 .task-list-item-checkbox {

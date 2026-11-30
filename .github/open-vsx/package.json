@@ -1,0 +1,7 @@
+{
+	"name": "markdown-preview-toolkit-open-vsx",
+	"private": true,
+	"dependencies": {
+		"ovsx": "1.4.0"
+	}
+}

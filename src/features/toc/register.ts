@@ -1,13 +1,12 @@
 import type { MarkdownIt } from "markdown-it";
 import * as vscode from "vscode";
 import { refreshPreview } from "../../shared/preview";
-import { type PreviewConfig, type TocSettings, installToc } from "./build";
+import { type TocSettings, installToc } from "./build";
 
 const SECTION = "markdownToolkit.toc";
 
 export interface TocFeature {
-	install(md: MarkdownIt, previewConfig: () => PreviewConfig): void;
-	readonly sidebarEnabled: () => boolean;
+	install(md: MarkdownIt): void;
 }
 
 export function registerToc(context: vscode.ExtensionContext): TocFeature {
@@ -30,8 +29,5 @@ export function registerToc(context: vscode.ExtensionContext): TocFeature {
 		})
 	);
 
-	return {
-		install: (md, previewConfig) => installToc(md, settings, labels, previewConfig),
-		sidebarEnabled: () => settings().sidebar,
-	};
+	return { install: md => installToc(md, settings, labels) };
 }

@@ -20,13 +20,13 @@ export function activate(context: vscode.ExtensionContext): {
 	extendMarkdownIt(md: MarkdownIt): MarkdownIt;
 } {
 	const router = new UriRouter(context);
-	const tools = registerDiagramTools(context, router);
-	const kroki = registerKroki(context, tools);
-	const mermaid = registerMermaid(context, kroki.renderMermaid);
+	const kroki = registerKroki(context, source => tools(source));
+	const tools = registerDiagramTools(context, router, kroki.source);
+	const routeDiagram = registerMermaid(context, kroki.render);
 	const toc = registerToc(context);
 	const taskList = registerTaskList(context, router);
 	const syntax = registerSyntax(context);
-	const renderers: FenceRenderer[] = [mermaid, kroki.render];
+	const renderers: FenceRenderer[] = [routeDiagram];
 
 	context.subscriptions.push(
 		vscode.commands.registerCommand("markdownToolkit.clearDiagramCache", () => {
@@ -38,9 +38,10 @@ export function activate(context: vscode.ExtensionContext): {
 	return {
 		extendMarkdownIt(md) {
 			installFenceRouter(md, renderers);
+			kroki.install(md);
 			syntax.install(md);
 			taskList.install(md);
-			toc.install(md, () => ({ tocSidebar: toc.sidebarEnabled() }));
+			toc.install(md);
 			return md;
 		},
 	};

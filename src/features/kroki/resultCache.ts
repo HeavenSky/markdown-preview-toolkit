@@ -1,51 +1,80 @@
 import { createHash } from "node:crypto";
-import { LruCache } from "../../shared/lru";
-import { type KrokiResult, isTransient } from "./client";
+import type { DiagramSource } from "../../markdown/tools";
+import { type KrokiFailure, MAX_SOURCE_BYTES, isTransient } from "./client";
+import type { PreparedKrokiSvg } from "./svg";
 
-const CACHE_CAPACITY = 200;
+const MAX_ENTRIES = 1024;
+const MAX_CACHED_BYTES = 64 * 1024 * 1024;
+const MAX_CONCURRENT = 4;
 const TRANSIENT_TTL_MS = 30_000;
-const REFRESH_DEBOUNCE_MS = 300;
-/** 活跃条目在持续不被查看这么久后移出活跃集合, 结果随之只受历史 LRU 约束。 */
-const ACTIVE_TTL_MS = 10 * 60_000;
+const REFRESH_INTERVAL_MS = 300;
+
+export type CachedResult =
+	| { readonly kind: "svg"; readonly image: PreparedKrokiSvg; readonly diagram: DiagramSource }
+	| { readonly kind: "error"; readonly failure: KrokiFailure };
 
 export interface KrokiCacheOptions {
-	readonly request: (server: string, type: string, source: string) => Promise<KrokiResult>;
-	/** 有新结果写入后调用, 300ms 防抖; 用于让预览重新渲染以取用缓存。 */
+	readonly request: (
+		server: string,
+		type: string,
+		source: string,
+		signal: AbortSignal,
+		key: string
+	) => Promise<CachedResult>;
 	readonly onUpdate: () => void;
 	readonly now?: () => number;
 }
 
 interface Entry {
-	readonly result: KrokiResult;
-	readonly expiresAt: number;
+	readonly key: string;
+	size: number;
+	users: number;
+	expiresAt: number;
+	requiredBytes?: number;
+	result?: CachedResult;
+	request?: AbortController;
 }
+
+interface Job {
+	readonly server: string;
+	readonly type: string;
+	readonly source: string;
+}
+
+interface RenderFrame {
+	readonly previous: Set<Entry>;
+	readonly current: Set<Entry>;
+	rejected: boolean;
+}
+
+const errorResult = (reason: "capacity" | "network" | "too-large"): CachedResult => ({
+	kind: "error",
+	failure: { reason },
+});
 
 export function cacheKey(server: string, type: string, source: string): string {
 	return createHash("sha256")
-		.update(server)
-		.update("\0")
-		.update(type)
-		.update("\0")
-		.update(source)
+		.update(JSON.stringify([server, type, source]))
 		.digest("hex");
 }
 
-/**
- * Kroki 结果缓存。markdown-it 的渲染是同步的, 而请求是异步的: 未命中时先返回 `undefined`
- * 让调用方输出占位, 后台请求完成后写入缓存并触发一次刷新, 刷新时再从缓存取结果。
- *
- * 只有新结果才触发刷新, 刷新后的渲染命中缓存不会再发请求, 因此不会形成刷新循环。
- * 最近被查看过的条目另存于活跃集合, 不随历史 LRU 淘汰: 活跃图表数超过 `CACHE_CAPACITY`
- * 时也不会互相淘汰, 进而避免每次刷新都重新请求刚被淘汰的图。
- */
 export class KrokiCache {
-	readonly #entries = new LruCache<string, Entry>(CACHE_CAPACITY);
-	/** 活跃预览所需的条目; `Entry` 与历史缓存共享同一个结果对象, 不复制 SVG 内容。 */
-	readonly #active = new Map<string, { entry: Entry; lastUsed: number }>();
-	readonly #inflight = new Map<string, Promise<void>>();
+	readonly #entries = new Map<string, Entry>();
+	readonly #idle = new Set<Entry>();
+	readonly #queued = new Map<Entry, Job>();
+	readonly #owners = new WeakMap<object, Set<Entry>>();
+	readonly #scopes = new Set<Set<Entry>>();
+	readonly #closed = new FinalizationRegistry<Set<Entry>>(scope => {
+		this.#scopes.delete(scope);
+		for (const entry of scope) this.#release(entry);
+		if (this.#limited > 0) this.#scheduleUpdate();
+	});
 	readonly #options: KrokiCacheOptions;
 	readonly #now: () => number;
-	#generation = 0;
+	#frame: RenderFrame | undefined;
+	#running = 0;
+	#size = 0;
+	#limited = 0;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: KrokiCacheOptions) {
@@ -53,70 +82,197 @@ export class KrokiCache {
 		this.#now = options.now ?? Date.now;
 	}
 
-	lookup(server: string, type: string, source: string): KrokiResult | undefined {
-		const key = cacheKey(server, type, source);
-		const now = this.#now();
-		this.#pruneActive(now);
-		const entry = this.#entries.get(key) ?? this.#active.get(key)?.entry;
-		if (entry && entry.expiresAt > now) {
-			this.#touchActive(key, entry, now);
-			return entry.result;
+	withPreview<T>(owner: object | undefined, render: () => T): T {
+		if (!owner) return render();
+		let previous = this.#owners.get(owner);
+		if (!previous) {
+			previous = new Set<Entry>();
+			this.#owners.set(owner, previous);
+			this.#scopes.add(previous);
+			this.#closed.register(owner, previous);
 		}
-		if (!this.#inflight.has(key)) this.#fetch(key, server, type, source);
-		return undefined;
+		const parent = this.#frame;
+		const frame: RenderFrame = { previous, current: new Set(), rejected: false };
+		this.#frame = frame;
+		try {
+			return render();
+		} finally {
+			this.#frame = parent;
+			let released = false;
+			for (const entry of previous) {
+				if (frame.current.has(entry)) continue;
+				this.#release(entry);
+				released = true;
+			}
+			previous.clear();
+			for (const entry of frame.current) previous.add(entry);
+			if (released && (frame.rejected || this.#limited > 0)) this.#scheduleUpdate();
+		}
+	}
+
+	lookup(server: string, type: string, source: string): CachedResult | undefined {
+		const size = Buffer.byteLength(source);
+		if (size > MAX_SOURCE_BYTES) return errorResult("too-large");
+		const key = cacheKey(server, type, source);
+		let entry = this.#entries.get(key);
+		if (!entry) {
+			if (!this.#makeRoom(size * 2)) {
+				if (this.#frame) this.#frame.rejected = true;
+				return errorResult("capacity");
+			}
+			entry = { key, size: size * 2, users: 0, expiresAt: Infinity };
+			this.#entries.set(key, entry);
+			this.#size += entry.size;
+		}
+		this.#retain(entry);
+		if (entry.requiredBytes !== undefined) {
+			if (!this.#resize(entry, entry.requiredBytes)) return entry.result;
+			entry.requiredBytes = undefined;
+			entry.result = undefined;
+			this.#limited--;
+		}
+		if (entry.result && entry.expiresAt > this.#now()) return entry.result;
+		if (!entry.request && !this.#queued.has(entry)) {
+			this.#queued.set(entry, { server, type, source });
+			this.#pump();
+		}
+	}
+
+	source(id: string): DiagramSource | undefined {
+		const entry = this.#entries.get(id);
+		return entry?.users && entry.result?.kind === "svg" ? entry.result.diagram : undefined;
+	}
+
+	releasePreviews(): void {
+		for (const scope of this.#scopes) {
+			for (const entry of scope) this.#release(entry);
+			scope.clear();
+		}
 	}
 
 	clear(): void {
-		this.#generation += 1;
+		for (const entry of this.#entries.values()) entry.request?.abort();
+		this.#queued.clear();
+		for (const scope of this.#scopes) scope.clear();
 		this.#entries.clear();
-		this.#active.clear();
-		this.#inflight.clear();
+		this.#idle.clear();
+		this.#size = 0;
+		this.#limited = 0;
+		if (this.#timer) clearTimeout(this.#timer);
+		this.#timer = undefined;
 	}
 
 	dispose(): void {
 		this.clear();
-		if (this.#timer) clearTimeout(this.#timer);
 	}
 
-	#touchActive(key: string, entry: Entry, now: number): void {
-		const active = this.#active.get(key);
-		if (active) {
-			active.entry = entry;
-			active.lastUsed = now;
-		} else {
-			this.#active.set(key, { entry, lastUsed: now });
+	#retain(entry: Entry): void {
+		const frame = this.#frame;
+		if (frame && !frame.current.has(entry)) {
+			frame.current.add(entry);
+			if (!frame.previous.has(entry)) entry.users++;
+		}
+		this.#idle.delete(entry);
+		if (!entry.users) this.#idle.add(entry);
+	}
+
+	#release(entry: Entry): void {
+		if (this.#entries.get(entry.key) !== entry || --entry.users > 0) return;
+		if (entry.request || this.#queued.has(entry)) this.#remove(entry);
+		else this.#idle.add(entry);
+	}
+
+	#remove(entry: Entry): void {
+		entry.request?.abort();
+		this.#queued.delete(entry);
+		this.#idle.delete(entry);
+		this.#entries.delete(entry.key);
+		this.#size -= entry.size;
+		if (entry.requiredBytes !== undefined) this.#limited--;
+	}
+
+	#makeRoom(bytes: number, current?: Entry): boolean {
+		while (
+			this.#entries.size + (current ? 0 : 1) > MAX_ENTRIES ||
+			this.#size + bytes > MAX_CACHED_BYTES
+		) {
+			const oldest = this.#idle.values().next().value;
+			if (!oldest) return false;
+			this.#remove(oldest);
+		}
+		return true;
+	}
+
+	#resize(entry: Entry, size: number): boolean {
+		const idle = this.#idle.delete(entry);
+		const fits = this.#makeRoom(size - entry.size, entry);
+		if (fits) {
+			this.#size += size - entry.size;
+			entry.size = size;
+		}
+		if (idle) this.#idle.add(entry);
+		return fits;
+	}
+
+	#pump(): void {
+		while (this.#running < MAX_CONCURRENT) {
+			const next = this.#queued.entries().next().value;
+			if (!next) return;
+			const [entry, job] = next;
+			this.#queued.delete(entry);
+			void this.#load(entry, job);
 		}
 	}
 
-	#pruneActive(now: number): void {
-		for (const [key, active] of this.#active) {
-			if (now - active.lastUsed > ACTIVE_TTL_MS) this.#active.delete(key);
+	async #load(entry: Entry, job: Job): Promise<void> {
+		const controller = new AbortController();
+		entry.request = controller;
+		this.#running++;
+		let result: CachedResult;
+		try {
+			result = await this.#options.request(
+				job.server,
+				job.type,
+				job.source,
+				controller.signal,
+				entry.key
+			);
+		} catch {
+			result = errorResult("network");
+		} finally {
+			entry.request = undefined;
+			this.#running--;
 		}
-	}
-
-	#fetch(key: string, server: string, type: string, source: string): void {
-		const generation = this.#generation;
-		const pending = this.#options.request(server, type, source).then(result => {
-			// 期间被清空过: 配置已变, 这个结果不再有效
-			if (generation !== this.#generation) return;
-			this.#inflight.delete(key);
-			const ttl =
-				result.kind === "error" && isTransient(result.failure)
-					? TRANSIENT_TTL_MS
-					: Infinity;
-			const entry = { result, expiresAt: this.#now() + ttl };
-			this.#entries.set(key, entry);
-			this.#touchActive(key, entry, this.#now());
+		if (this.#entries.get(entry.key) === entry) {
+			const size =
+				result.kind === "svg"
+					? (result.image.src.length + result.diagram.svg.length) * 2
+					: result.failure.reason === "http"
+						? result.failure.detail.length * 2
+						: 0;
+			if (this.#resize(entry, size)) {
+				entry.result = result;
+				entry.expiresAt =
+					result.kind === "error" && isTransient(result.failure)
+						? this.#now() + TRANSIENT_TTL_MS
+						: Infinity;
+			} else {
+				this.#size -= entry.size;
+				entry.size = 0;
+				entry.requiredBytes = size;
+				entry.result = errorResult("capacity");
+				this.#limited++;
+			}
 			this.#scheduleUpdate();
-		});
-		this.#inflight.set(key, pending);
+		}
+		this.#pump();
 	}
 
 	#scheduleUpdate(): void {
-		if (this.#timer) clearTimeout(this.#timer);
+		if (this.#timer) return;
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
 			this.#options.onUpdate();
-		}, REFRESH_DEBOUNCE_MS);
+		}, REFRESH_INTERVAL_MS);
 	}
 }

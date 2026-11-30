@@ -73,6 +73,14 @@ describe("GitHub 提示块", () => {
 		expect(html).toContain("body");
 	});
 
+	it.each(["`", "*"])("标题末尾的 %s 不参与正文内联解析", delimiter => {
+		const html = render(`> [!note] Read ${delimiter}value\n> Body${delimiter} and **bold**.\n`);
+		expect(html).toContain(`</svg>Read ${delimiter}value</p>`);
+		expect(html).toContain(
+			`<p data-line="1" class="code-line">Body${delimiter} and <strong>bold</strong>.</p>`
+		);
+	});
+
 	it("Obsidian 类型按别名取样式, 未知类型按 note 显示并以类型名为标题", () => {
 		const bug = render("> [!bug]\n> x\n");
 		expect(bug).toContain(
@@ -83,6 +91,9 @@ describe("GitHub 提示块", () => {
 		expect(custom).toContain("markdown-alert-note");
 		expect(custom).toContain('data-callout="my-thing"');
 		expect(custom).toContain("</svg>My-thing</p>");
+		const constructor = render("> [!constructor] Heading\n> body\n");
+		expect(constructor).toContain("markdown-alert-note");
+		expect(constructor).toContain("</svg>Heading</p>");
 		expect(render("> [!WARNING]\n> x\n")).not.toContain("data-callout");
 	});
 

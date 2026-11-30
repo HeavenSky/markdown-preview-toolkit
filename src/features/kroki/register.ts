@@ -1,36 +1,15 @@
+import type { MarkdownIt } from "markdown-it";
 import * as vscode from "vscode";
 import type { FenceRenderer } from "../../markdown/fence";
-import type { DiagramTools } from "../../markdown/tools";
+import type { DiagramSource, DiagramTools } from "../../markdown/tools";
 import { refreshPreview } from "../../shared/preview";
+import { type KrokiFailure, requestKroki, validTimeout } from "./client";
+import { DIAGRAM_OPTIONS, resolveKrokiLanguages, resolveServer } from "./languages";
+import { type KrokiMessages, type KrokiSettings, createKrokiRenderer } from "./render";
 import { KrokiCache } from "./resultCache";
-import { type KrokiFailure, requestKroki } from "./client";
-import { DIAGRAM_OPTIONS, normalizeServer, resolveKrokiLanguages } from "./languages";
-import {
-	type KrokiMessages,
-	type KrokiSettings,
-	createKrokiRenderer,
-	createKrokiTypeRenderer,
-	prepareResult,
-} from "./render";
-import { krokiPrefix } from "./svg";
+import { prepareKrokiSvg } from "./svg";
 
 const SECTION = "markdownToolkit.kroki";
-const MIN_TIMEOUT_MS = 1_000;
-
-/**
- * 默认超时取自 manifest (`inspect().defaultValue`), 不在源码里留第二份字面量;
- * 连 manifest 都读不到时退到最小值, 保证永远是一个可用的正超时。
- */
-function readTimeoutMs(config: vscode.WorkspaceConfiguration): number {
-	const value = config.get("timeout");
-	if (typeof value === "number" && Number.isFinite(value)) {
-		return Math.max(MIN_TIMEOUT_MS, value);
-	}
-	const fallback = config.inspect("timeout")?.defaultValue;
-	return typeof fallback === "number" && Number.isFinite(fallback)
-		? Math.max(MIN_TIMEOUT_MS, fallback)
-		: MIN_TIMEOUT_MS;
-}
 
 function describeFailure(failure: KrokiFailure, server: string): string {
 	switch (failure.reason) {
@@ -39,22 +18,31 @@ function describeFailure(failure: KrokiFailure, server: string): string {
 		case "timeout":
 			return vscode.l10n.t("Kroki did not respond within {0} ms.", failure.timeoutMs);
 		case "network":
+			return vscode.l10n.t("Could not reach the Kroki server at {0}.", server);
+		case "redirect":
 			return vscode.l10n.t(
-				"Could not reach the Kroki server at {0}: {1}",
-				server,
-				failure.detail
+				"Kroki redirected the request. Set markdownToolkit.kroki.server to the final endpoint."
 			);
 		case "not-svg":
 			return vscode.l10n.t("Kroki returned a response that is not an SVG image.");
+		case "too-large":
+			return vscode.l10n.t("The diagram source or Kroki response exceeds the size limit.");
+		case "capacity":
+			return vscode.l10n.t(
+				"The diagram cache is full. Close another preview or reduce the number or size of diagrams."
+			);
 	}
 }
 
 const messages: KrokiMessages = {
 	pending: () => vscode.l10n.t("Rendering diagram…"),
-	invalidServer: raw =>
+	invalidServer: () =>
 		vscode.l10n.t(
-			"Invalid Kroki server URL: {0}. Set markdownToolkit.kroki.server to an http or https URL.",
-			raw
+			"Invalid Kroki server URL. Set markdownToolkit.kroki.server in your user settings to an HTTP or HTTPS URL."
+		),
+	invalidTimeout: () =>
+		vscode.l10n.t(
+			"Invalid Kroki timeout. Set markdownToolkit.kroki.timeout to a whole number of milliseconds in the allowed range."
 		),
 	failure: describeFailure,
 	alt: type => vscode.l10n.t("{0} diagram", type),
@@ -62,44 +50,88 @@ const messages: KrokiMessages = {
 
 export interface KrokiFeature {
 	readonly render: FenceRenderer;
-	/** 按 Kroki 的 mermaid 类型渲染, 供内置 mermaid 不可用时兜底。 */
-	readonly renderMermaid: FenceRenderer;
+	install(md: MarkdownIt): void;
+	source(id: string): DiagramSource | undefined;
 	clear(): void;
 }
 
+function previewOwner(env: unknown): object | undefined {
+	const provider = (env as { resourceProvider?: unknown } | undefined)?.resourceProvider;
+	return provider && typeof provider === "object" ? provider : undefined;
+}
+
 export function registerKroki(context: vscode.ExtensionContext, tools: DiagramTools): KrokiFeature {
-	let settings: KrokiSettings | undefined;
-	let timeoutMs = 0;
-	const readSettings = (): KrokiSettings => {
+	let settings: Omit<KrokiSettings, "server"> | undefined;
+	let perRender = new WeakMap<object, KrokiSettings>();
+	const readCommonSettings = (): Omit<KrokiSettings, "server"> => {
 		if (!settings) {
 			const config = vscode.workspace.getConfiguration(SECTION);
-			const rawServer = String(config.get<string>("server") ?? "");
-			timeoutMs = readTimeoutMs(config);
+			const enabled = config.inspect<boolean>("enabled");
+			const timeout = config.get("timeout");
 			settings = {
-				enabled: config.get<boolean>("enabled") === true,
-				server: normalizeServer(rawServer),
-				rawServer,
+				enabled: enabled?.globalValue !== false && config.get<boolean>("enabled") === true,
+				timeoutMs: validTimeout(timeout) ? timeout : undefined,
 				languages: resolveKrokiLanguages(config.get("languages")),
 				darkMode: config.get<boolean>("darkMode") === true,
 			};
 		}
 		return settings;
 	};
+	const readSettings = (env: unknown): KrokiSettings => {
+		const scope = typeof env === "object" && env !== null ? env : undefined;
+		const saved = scope && perRender.get(scope);
+		if (saved) return saved;
+		const document =
+			(scope as { currentDocument?: vscode.Uri } | undefined)?.currentDocument ??
+			(previewOwner(scope) as { resource?: vscode.Uri } | undefined)?.resource;
+		const config = vscode.workspace.getConfiguration(SECTION, document);
+		const current = {
+			...readCommonSettings(),
+			server: resolveServer(config.inspect("server")),
+		};
+		if (scope) perRender.set(scope, current);
+		return current;
+	};
 
 	const cache = new KrokiCache({
-		request: async (server, type, source) =>
-			prepareResult(
-				await requestKroki(fetch, server, type, source, timeoutMs, DIAGRAM_OPTIONS[type]),
-				krokiPrefix(server, type, source)
-			),
+		async request(server, type, source, signal, id) {
+			const { timeoutMs } = readCommonSettings();
+			if (timeoutMs === undefined) return { kind: "error", failure: { reason: "network" } };
+			const opts = Object.hasOwn(DIAGRAM_OPTIONS, type) ? DIAGRAM_OPTIONS[type] : undefined;
+			const result = await requestKroki(fetch, server, type, source, timeoutMs, opts, signal);
+			if (result.kind === "error") return result;
+			const image = prepareKrokiSvg(result.svg, {
+				text: vscode.workspace.getConfiguration("markdown.preview").get("fontFamily", ""),
+				mono: vscode.workspace.getConfiguration("editor").get("fontFamily", ""),
+			});
+			return image
+				? { kind: "svg", image, diagram: { id, type, svg: result.svg } }
+				: { kind: "error", failure: { reason: "not-svg" } };
+		},
 		onUpdate: refreshPreview,
 	});
 
 	context.subscriptions.push(
 		{ dispose: () => cache.dispose() },
+		vscode.window.tabGroups.onDidChangeTabs(event => {
+			const isPreview = ({ input }: vscode.Tab) =>
+				input instanceof vscode.TabInputWebview &&
+				input.viewType.endsWith("markdown.preview");
+			if (
+				event.closed.some(isPreview) &&
+				!vscode.window.tabGroups.all.some(group => group.tabs.some(isPreview))
+			)
+				cache.releasePreviews();
+		}),
 		vscode.workspace.onDidChangeConfiguration(event => {
-			if (!event.affectsConfiguration(SECTION)) return;
+			if (
+				!event.affectsConfiguration(SECTION) &&
+				!event.affectsConfiguration("markdown.preview.fontFamily") &&
+				!event.affectsConfiguration("editor.fontFamily")
+			)
+				return;
 			settings = undefined;
+			perRender = new WeakMap();
 			cache.clear();
 			refreshPreview();
 		})
@@ -107,7 +139,12 @@ export function registerKroki(context: vscode.ExtensionContext, tools: DiagramTo
 
 	return {
 		render: createKrokiRenderer(readSettings, cache, messages, tools),
-		renderMermaid: createKrokiTypeRenderer("mermaid", readSettings, cache, messages, tools),
+		install(md) {
+			const render = md.renderer.render.bind(md.renderer);
+			md.renderer.render = (tokens, options, env) =>
+				cache.withPreview(previewOwner(env), () => render(tokens, options, env));
+		},
+		source: id => cache.source(id),
 		clear: () => cache.clear(),
 	};
 }

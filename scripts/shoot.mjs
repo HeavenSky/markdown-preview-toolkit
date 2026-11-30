@@ -20,11 +20,10 @@ const settings = {};
 if (process.env.MTK_KROKI_SERVER)
 	settings["markdownToolkit.kroki.server"] = process.env.MTK_KROKI_SERVER;
 
-// id 决定独立实例的配置目录名, 要短; port 在各插件之间错开, 便于并行重拍
+// id 保持简短, 以满足 VS Code 的 IPC 路径长度限制。
 const h = await launch({
 	repo: REPO,
 	id: "mdtk",
-	port: 9346,
 	settings,
 	setup(ws) {
 		fs.copyFileSync(path.join(REPO, "test/fixtures", SAMPLE), path.join(ws, SAMPLE));

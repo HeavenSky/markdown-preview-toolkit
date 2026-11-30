@@ -1,19 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type { MarkdownIt, Token } from "markdown-it";
 import { containerAttrs, escapeHtml } from "../../markdown/html";
 import { TOC_TOKEN, tocBlockRule } from "./marker";
-
-const PLACEHOLDER = "<!--markdown-toolkit:toc-->";
 
 export interface TocSettings {
 	readonly minLevel: number;
 	readonly maxLevel: number;
 	readonly sidebar: boolean;
-}
-
-/** 预览脚本无法读取设置, 经渲染结果末尾的隐藏元素传递它们需要的开关。 */
-export interface PreviewConfig {
-	readonly tocSidebar: boolean;
-	readonly codeCopy?: boolean;
 }
 
 export interface TocLabels {
@@ -120,37 +113,44 @@ export function buildSidebar(list: string, labels: TocLabels): string {
 	);
 }
 
-export function buildPreviewConfig(config: PreviewConfig): string {
-	return `<div id="mtk-preview-config" hidden data-config="${escapeHtml(JSON.stringify(config))}"></div>\n`;
-}
-
 /**
  * 安装 `[TOC]` 块规则, 并包装 `md.renderer.render`: 先调用原渲染, 此时核心已给标题写入 id,
- * 再用这些 id 生成目录替换占位, 并在末尾追加悬浮目录栏与预览脚本配置。
+ * 再将目录填入本轮 TOC token 渲染留下的位置。
  */
 export function installToc(
 	md: MarkdownIt,
 	settings: () => TocSettings,
-	labels: () => TocLabels,
-	previewConfig: () => PreviewConfig
+	labels: () => TocLabels
 ): void {
 	md.block.ruler.before("paragraph", TOC_TOKEN, tocBlockRule);
+	let slot = "";
 	md.renderer.rules[TOC_TOKEN] = (tokens, idx) => {
 		const token = tokens[idx];
-		return token ? `<div${containerAttrs(token, "mtk-toc")}>${PLACEHOLDER}</div>\n` : "";
+		return token ? `<div${containerAttrs(token, "mtk-toc")}>${slot}</div>\n` : "";
 	};
 
 	const render = md.renderer.render.bind(md.renderer);
 	md.renderer.render = (tokens, options, env) => {
-		let html = render(tokens, options, env);
+		const previousSlot = slot;
+		const marker = tokens.some(token => token.type === TOC_TOKEN)
+			? `<!--markdown-toolkit:toc:${randomUUID()}-->`
+			: "";
+		slot = marker;
+		let html: string;
+		try {
+			html = render(tokens, options, env);
+		} finally {
+			slot = previousSlot;
+		}
 		const current = settings();
+		if (!marker && !current.sidebar) return html;
 		const [min, max] = levelRange(current);
 		const headings = collectHeadings(tokens).filter(
 			heading => heading.level >= min && heading.level <= max
 		);
 		const list = buildTocList(headings, [min, max]);
-		html = html.split(PLACEHOLDER).join(list);
+		if (marker) html = html.replaceAll(marker, () => list);
 		if (current.sidebar && headings.length >= 2) html += buildSidebar(list, labels());
-		return html + buildPreviewConfig(previewConfig());
+		return html;
 	};
 }

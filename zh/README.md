@@ -42,6 +42,8 @@ BPMN、Excalidraw 和 diagrams.net 还需要 Kroki 的配套容器（`yuzutech/k
 
 ## 把图表复制、另存或单独打开为 SVG
 
+同一预览含有多张图表时，各图表使用独立的 SVG 标识。
+
 鼠标悬停在图表上，点击右上角的源码图标，可以复制 SVG 源码、另存为 `.svg` 文件，或在 VS Code 的图片查看器中单独打开。菜单出现在 Kroki 渲染的图表上（包括改由 Kroki 渲染的 Mermaid 图），拿到的始终是 Kroki 返回的原始 SVG，而不是预览里改过样式的副本。第一次使用时，VS Code 会询问是否允许插件打开 `vscode://` 链接，勾选 **Do not ask me again for this extension** 后不再询问。
 
 ![PlantUML 图表上的源码菜单：复制、另存与单独查看 SVG](../media/screenshots/source-menu.png)

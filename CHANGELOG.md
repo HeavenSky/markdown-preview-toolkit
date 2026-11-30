@@ -2,9 +2,13 @@
 
 **English** · [简体中文](./zh/CHANGELOG.md)
 
-## v0.0.4 2026-11-08
+## v0.0.4 2026-11-30 Safer diagram and document previews
 
-- Maintenance: the Kroki timeout default is now read from the extension manifest instead of a second copy in the source, and the release check validates that every setting's declared default stays consistent with the schema, so the Settings UI can no longer drift from actual behavior.
+### Fixed
+
+- Mermaid and Kroki previews keep generated SVG isolated, including when multiple diagrams appear in the same document.
+- Table-of-contents updates and task toggles stay confined to the intended document content.
+- The Kroki timeout shown in settings matches the default used for rendering.
 
 ## v0.0.3 2026-11-05
 

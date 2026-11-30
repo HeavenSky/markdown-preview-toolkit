@@ -40,6 +40,8 @@ BPMN, Excalidraw and diagrams.net need Kroki's companion containers (`yuzutech/k
 
 ## Copy, save or open any diagram as SVG
 
+When a preview contains several diagrams, their SVG identifiers are kept separate.
+
 Hover a diagram and click the source icon in its top-right corner to copy the SVG source, save it as a `.svg` file, or open it on its own in VS Code's image viewer. The menu appears on Kroki diagrams, including Mermaid diagrams that fall back to Kroki, and always gives you the original SVG Kroki returned, not the restyled copy shown in the preview. The first time, VS Code asks whether to let the extension open a `vscode://` link; tick **Do not ask me again for this extension** to skip the prompt.
 
 ![The source menu on a PlantUML diagram with Copy SVG, Save SVG and Open SVG](media/screenshots/source-menu.png)
